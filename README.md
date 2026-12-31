@@ -1,5 +1,7 @@
 # ScreenLink — iPad 有线投屏到 Mac + 无损级录屏
 
+> **直接下载**：[最新 Release](https://github.com/Luno319/ScreenLink/releases/latest) 里的 `ScreenLink-1.0.zip`，解压后双击 `ScreenLink.app` 即可用，无需安装。
+
 一个自己跑在 Mac 上的小工具：iPad 用 **双头 Type-C 数据线** 连到 Mac 后，把 iPad 画面实时接进 Mac 的窗口（连续帧、最长 60fps），并且自带**逐帧全帧录制（ProRes + 原声）**和**无损 PNG 截图**。
 
 已经编译好，双击就能用：
