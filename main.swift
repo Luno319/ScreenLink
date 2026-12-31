@@ -10,6 +10,7 @@ import CoreVideo
 import QuartzCore
 import VideoToolbox
 import CoreMediaIO
+import ScreenCaptureKit
 
 // MARK: - iOS 屏幕采集开关（macOS 现在要求客户端显式开启）
 
@@ -441,6 +442,91 @@ final class CastWindow: NSWindow {
     override var canBecomeMain: Bool { true }
 }
 
+// MARK: - 录 Mac 屏幕（无线投屏过来的画面，走 ScreenCaptureKit，可带系统声音）
+
+@available(macOS 15.0, *)
+final class ScreenCastRecorder: NSObject, SCRecordingOutputDelegate {
+    private var stream: SCStream?
+    private var recordingOutput: SCRecordingOutput?
+    private(set) var url: URL?
+    var onEvent: ((String) -> Void)?
+    // 停止时要等系统把 moov 尾写完，否则录出来的文件打不开
+    private var finished = false
+    private var failed: String?
+
+    func start(display: SCDisplay, codec: RecordCodec, url: URL) async throws {
+        let filter = SCContentFilter(display: display, excludingWindows: [])
+        let config = SCStreamConfiguration()
+        // SCDisplay 的宽高是“点”，CGDisplayPixelsWide 在 HiDPI 上也只回点；要按真实物理像素（Retina 2x）录，才叫原始分辨率
+        var pw = 0, ph = 0
+        if let mode = CGDisplayCopyDisplayMode(display.displayID), mode.pixelWidth > 0 {
+            pw = mode.pixelWidth
+            ph = mode.pixelHeight
+        }
+        if pw <= 0 {
+            let scale = NSScreen.screens.first { ($0.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?.uint32Value == display.displayID }?.backingScaleFactor ?? 2
+            pw = Int((Double(display.width) * scale).rounded())
+            ph = Int((Double(display.height) * scale).rounded())
+        }
+        config.width = pw > 0 ? pw : display.width
+        config.height = ph > 0 ? ph : display.height
+        config.minimumFrameInterval = CMTime(value: 1, timescale: 60)
+        config.queueDepth = 6
+        config.showsCursor = false
+        config.capturesAudio = true
+        config.sampleRate = 48000
+        config.channelCount = 2
+        config.excludesCurrentProcessAudio = true
+
+        let rc = SCRecordingOutputConfiguration()
+        rc.outputURL = url
+        rc.outputFileType = .mov
+        if rc.availableVideoCodecTypes.contains(codec.avCodec) {
+            rc.videoCodecType = codec.avCodec
+        } else if rc.availableVideoCodecTypes.contains(.hevc) {
+            rc.videoCodecType = .hevc
+        }
+
+        let out = SCRecordingOutput(configuration: rc, delegate: self)
+        let s = SCStream(filter: filter, configuration: config, delegate: nil)
+        try s.addRecordingOutput(out)
+        try await s.startCapture()
+
+        self.stream = s
+        self.recordingOutput = out
+        self.url = url
+    }
+
+    func stop() async {
+        guard let s = stream else { return }
+        // 顺序很重要：先停采集，系统会自动把录制文件收尾封装；先摘 recordingOutput 会导致文件缺 moov 打不开
+        try? await s.stopCapture()
+        for _ in 0..<80 {                      // 最多等 8 秒收尾
+            if finished || failed != nil { break }
+            try? await Task.sleep(nanoseconds: 100_000_000)
+        }
+        if let out = recordingOutput {
+            try? s.removeRecordingOutput(out)
+        }
+        stream = nil
+        recordingOutput = nil
+    }
+
+    func recordingOutputDidStartRecording(_ recordingOutput: SCRecordingOutput) {
+        onEvent?("系统录屏已开始")
+    }
+
+    func recordingOutput(_ recordingOutput: SCRecordingOutput, didFailWithError error: Error) {
+        failed = error.localizedDescription
+        onEvent?("系统录屏失败：\(error.localizedDescription)")
+    }
+
+    func recordingOutputDidFinishRecording(_ recordingOutput: SCRecordingOutput) {
+        finished = true
+        onEvent?("录屏文件已封装完成")
+    }
+}
+
 
 // MARK: - 自测：合成帧验证编码链路
 
@@ -503,6 +589,7 @@ final class MirrorController: NSObject, AVCaptureVideoDataOutputSampleBufferDele
     private let castScreenPopup = NSPopUpButton(frame: .zero, pullsDown: false)
     private let castButton = NSButton(title: "投屏到屏幕", target: nil, action: nil)
     private let airplayButton = NSButton(title: "AirPlay 无线", target: nil, action: nil)
+    private let screenRecButton = NSButton(title: "● 录屏幕", target: nil, action: nil)
     private let infoLabel = NSTextField(labelWithString: "未连接设备")
     private let recordLabel = NSTextField(labelWithString: "")
     private let logLabel = NSTextField(labelWithString: "")
@@ -528,6 +615,8 @@ final class MirrorController: NSObject, AVCaptureVideoDataOutputSampleBufferDele
     private var castWindow: CastWindow?
     private var castView: PreviewView?
     private var escapeMonitor: Any?
+    private var screenRecorder: Any?          // ScreenCastRecorder（macOS 15+）
+    private var screenRecStartDate: Date?
 
     private let videoQueue = DispatchQueue(label: "screenlink.video")
     private let audioQueue = DispatchQueue(label: "screenlink.audio")
@@ -626,7 +715,11 @@ final class MirrorController: NSObject, AVCaptureVideoDataOutputSampleBufferDele
         airplayButton.action = #selector(airplayTapped(_:))
         airplayButton.bezelStyle = .rounded
 
-        let topBar = NSStackView(views: [devicePopup, refreshButton, mirrorButton, zoomPopup, castScreenPopup, castButton, airplayButton])
+        screenRecButton.target = self
+        screenRecButton.action = #selector(screenRecTapped(_:))
+        screenRecButton.bezelStyle = .rounded
+
+        let topBar = NSStackView(views: [devicePopup, refreshButton, mirrorButton, zoomPopup, castScreenPopup, castButton, airplayButton, screenRecButton])
         topBar.orientation = .horizontal
         topBar.spacing = 8
         topBar.edgeInsets = NSEdgeInsets(top: 6, left: 10, bottom: 6, right: 10)
@@ -1223,6 +1316,90 @@ final class MirrorController: NSObject, AVCaptureVideoDataOutputSampleBufferDele
         log("已退出投屏")
     }
 
+    // MARK: 录 Mac 屏幕（无线投屏用）
+
+    @objc private func screenRecTapped(_ sender: Any?) {
+        if screenRecorder != nil {
+            stopScreenRecording()
+            return
+        }
+        if isRecording {
+            log("正在录 iPad，先点「停止录制」再录屏幕。")
+            NSSound.beep()
+            return
+        }
+        if #available(macOS 15.0, *) {
+            startScreenRecording()
+        } else {
+            log("系统版本太低，录屏幕功能需要 macOS 15 以上。")
+        }
+    }
+
+    @available(macOS 15.0, *)
+    private func startScreenRecording() {
+        // 不拿 preflight 当硬门槛（ad-hoc 签名下它常年返回 false），直接试，真没权限时系统会报错再引导
+        if !CGPreflightScreenCaptureAccess() {
+            CGRequestScreenCaptureAccess()
+        }
+        let screens = NSScreen.screens
+        let idx = min(max(0, castScreenPopup.indexOfSelectedItem), max(0, screens.count - 1))
+        let targetID = screens.indices.contains(idx)
+            ? (screens[idx].deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?.uint32Value
+            : nil
+        let codec = selectedCodec
+        let url = recordingsDirectory().appendingPathComponent("投屏录屏 \(timestampName()).mov")
+        log("正在准备录屏…（第一次会弹权限框）")
+        Task { [weak self] in
+            guard let self else { return }
+            do {
+                let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
+                let display = content.displays.first { $0.displayID == targetID } ?? content.displays.first
+                guard let display else { throw Recorder.StartFailure(message: "系统没给出可录的显示器") }
+                let rec = ScreenCastRecorder()
+                rec.onEvent = { [weak self] msg in
+                    DispatchQueue.main.async { self?.log(msg) }
+                }
+                try await rec.start(display: display, codec: codec, url: url)
+                await MainActor.run {
+                    self.screenRecorder = rec
+                    self.screenRecStartDate = Date()
+                    self.screenRecButton.title = "■ 停止录屏"
+                    let name = screens.indices.contains(idx) ? screens[idx].localizedName : "屏幕"
+                    self.log("正在录「\(name)」整块屏幕（含系统声音，\(codec.title)）→ \(url.lastPathComponent)　把系统录屏窗口最小化不影响录制")
+                }
+            } catch {
+                await MainActor.run {
+                    self.log("录屏启动失败：\(error.localizedDescription)")
+                    if let u = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture") {
+                        NSWorkspace.shared.open(u)
+                    }
+                }
+            }
+        }
+    }
+
+    private func stopScreenRecording() {
+        guard #available(macOS 15.0, *), let rec = screenRecorder as? ScreenCastRecorder else {
+            screenRecorder = nil
+            screenRecButton.title = "● 录屏幕"
+            return
+        }
+        let url = rec.url
+        screenRecorder = nil
+        screenRecStartDate = nil
+        screenRecButton.title = "● 录屏幕"
+        Task {
+            await rec.stop()
+            await MainActor.run { [weak self] in
+                if let url {
+                    self?.log("录屏已保存：\(url.lastPathComponent)")
+                } else {
+                    self?.log("录屏已停止")
+                }
+            }
+        }
+    }
+
     @objc private func airplayTapped(_ sender: Any?) {
         if let url = URL(string: "x-apple.systempreferences:com.apple.AirDrop-Handoff-Settings.extension") {
             NSWorkspace.shared.open(url)
@@ -1262,6 +1439,7 @@ final class MirrorController: NSObject, AVCaptureVideoDataOutputSampleBufferDele
     }
 
     func shutdown() {
+        if screenRecorder != nil { stopScreenRecording() }
         stopMirroring()
     }
 }
