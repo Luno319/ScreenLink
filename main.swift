@@ -106,23 +106,41 @@ func fileSize(of url: URL?) -> Int64 {
 // MARK: - 录制器（ProRes / HEVC 写入）
 
 enum RecordCodec: Int {
-    case proRes4444 = 0
-    case proRes422HQ = 1
-    case hevc = 2
+    case hevcHigh = 0
+    case hevcSmall = 1
+    case proRes422HQ = 2
+    case proRes4444 = 3
 
     var title: String {
         switch self {
-        case .proRes4444: return "ProRes 4444（近无损）"
-        case .proRes422HQ: return "ProRes 422 HQ（视觉无损）"
-        case .hevc: return "HEVC 高码率（体积小）"
+        case .hevcHigh: return "HEVC 高画质（约 40Mbps，推荐）"
+        case .hevcSmall: return "HEVC 省空间（约 15Mbps）"
+        case .proRes422HQ: return "ProRes 422 HQ（体积约 1/4）"
+        case .proRes4444: return "ProRes 4444（体积最大）"
         }
     }
 
     var avCodec: AVVideoCodecType {
         switch self {
-        case .proRes4444: return .proRes4444
+        case .hevcHigh, .hevcSmall: return .hevc
         case .proRes422HQ: return .proRes422HQ
-        case .hevc: return .hevc
+        case .proRes4444: return .proRes4444
+        }
+    }
+
+    /// HEVC 每像素每帧分到的比特数，用来按分辨率/帧率算目标码率
+    var bitsPerPixel: Double {
+        switch self {
+        case .hevcHigh: return 0.30
+        case .hevcSmall: return 0.12
+        default: return 0
+        }
+    }
+
+    var isHEVC: Bool {
+        switch self {
+        case .hevcHigh, .hevcSmall: return true
+        default: return false
         }
     }
 
@@ -136,7 +154,7 @@ final class Recorder {
     private var audioInput: AVAssetWriterInput?
     private var sessionStarted = false
     private(set) var url: URL?
-    private(set) var codec: RecordCodec = .proRes4444
+    private(set) var codec: RecordCodec = .hevcHigh
     private(set) var droppedFrames = 0
     private(set) var appendError: String?
 
@@ -164,14 +182,17 @@ final class Recorder {
             s[AVVideoCompressionPropertiesKey] = [
                 AVVideoExpectedSourceFrameRateKey: Int(max(1, fps.rounded()))
             ]
-        case .hevc:
+        case .hevcHigh, .hevcSmall:
             s[AVVideoColorPropertiesKey] = colorProperties
-            let bitrate = max(20_000_000, Int(size.width * size.height * max(24, fps) * 0.45))
+            // 源头本身已经是 iPad 端编码过的流，码率给到"够用"就行，再高只是白占硬盘
+            let target = size.width * size.height * max(24, fps) * codec.bitsPerPixel
+            let bitrate = max(12_000_000, Int(target))
             s[AVVideoCompressionPropertiesKey] = [
                 AVVideoAverageBitRateKey: bitrate,
                 AVVideoExpectedSourceFrameRateKey: Int(max(1, fps.rounded())),
                 AVVideoProfileLevelKey: kVTProfileLevel_HEVC_Main10_AutoLevel as String,
-                AVVideoAllowFrameReorderingKey: false
+                AVVideoAllowFrameReorderingKey: false,
+                AVVideoMaxKeyFrameIntervalKey: Int(max(24, fps.rounded()) * 2)
             ]
         }
         return s
@@ -281,6 +302,74 @@ final class Recorder {
 
 // MARK: - 画面视图
 
+// MARK: - 声音实时播放（iPad 把音频路由交给 USB 后自己不出声，这里补上"从 Mac 出声"）
+
+/// 用 AVSampleBufferAudioRenderer 直接播采集到的 CMSampleBuffer：
+/// 不自己搭 AVAudioEngine（那个遇到交错格式会抛 ObjC 异常，Swift 接不住，直接 abort 闪退）
+final class AudioMonitor {
+    private let renderer = AVSampleBufferAudioRenderer()
+    private let synchronizer = AVSampleBufferRenderSynchronizer()
+    private var running = false
+    private var attached = false
+    private var timebaseSet = false
+    private(set) var lastError: String?
+    private(set) var playedBuffers = 0
+    private(set) var droppedBuffers = 0
+    private let lock = NSLock()
+
+    var isReady: Bool { running && renderer.status != .failed }
+    var hasFailed: Bool { running && renderer.status == .failed }
+
+    func start() {
+        lock.lock(); defer { lock.unlock() }
+        guard !running else { return }
+        if !attached {
+            synchronizer.addRenderer(renderer)
+            attached = true
+        }
+        synchronizer.setRate(1.0, time: synchronizer.currentTime())
+        running = true
+        timebaseSet = false
+        playedBuffers = 0
+        droppedBuffers = 0
+        lastError = nil
+    }
+
+    func enqueue(_ sampleBuffer: CMSampleBuffer) {
+        lock.lock(); defer { lock.unlock() }
+        guard running else { return }
+        if renderer.status == .failed {
+            if lastError == nil {
+                lastError = "播放器进入失败状态：\(renderer.error?.localizedDescription ?? "未知原因")"
+            }
+            return
+        }
+        guard renderer.isReadyForMoreMediaData else {
+            droppedBuffers += 1   // 播放跟不上就丢，别让声音越积越迟
+            return
+        }
+        let pts = CMSampleBufferGetPresentationTimeStamp(sampleBuffer)
+        if !timebaseSet, pts.isValid, pts.isNumeric {
+            // 采集时间戳是绝对主机时钟，必须先把时间基对齐，否则会被当成"未来很久才播"
+            synchronizer.setRate(1.0, time: pts)
+            timebaseSet = true
+        }
+        renderer.enqueue(sampleBuffer)
+        playedBuffers += 1
+    }
+
+    func stop() {
+        lock.lock(); defer { lock.unlock() }
+        guard running else { return }
+        running = false
+        timebaseSet = false
+        renderer.flush()
+        synchronizer.setRate(0, time: synchronizer.currentTime())
+    }
+}
+
+// MARK: - 预览
+
 final class PreviewView: NSView {
     let imageLayer = CALayer()
     var pixelSize: CGSize = .zero {
@@ -346,6 +435,12 @@ final class PreviewView: NSView {
     var onZoomChanged: ((Double) -> Void)?
 }
 
+/// 全屏投屏用的无边框窗口（borderless 默认不能当 key window，Esc 就收不到）
+final class CastWindow: NSWindow {
+    override var canBecomeKey: Bool { true }
+    override var canBecomeMain: Bool { true }
+}
+
 
 // MARK: - 自测：合成帧验证编码链路
 
@@ -402,8 +497,12 @@ final class MirrorController: NSObject, AVCaptureVideoDataOutputSampleBufferDele
     private let recordButton = NSButton(title: "● 开始录制", target: nil, action: nil)
     private let codecPopup = NSPopUpButton(frame: .zero, pullsDown: false)
     private let audioCheck = NSButton(checkboxWithTitle: "同时录 iPad 声音", target: nil, action: nil)
+    private let monitorCheck = NSButton(checkboxWithTitle: "在 Mac 上播放 iPad 声音", target: nil, action: nil)
     private let snapshotButton = NSButton(title: "截图", target: nil, action: nil)
     private let folderButton = NSButton(title: "打开录制文件夹", target: nil, action: nil)
+    private let castScreenPopup = NSPopUpButton(frame: .zero, pullsDown: false)
+    private let castButton = NSButton(title: "投屏到屏幕", target: nil, action: nil)
+    private let airplayButton = NSButton(title: "AirPlay 无线", target: nil, action: nil)
     private let infoLabel = NSTextField(labelWithString: "未连接设备")
     private let recordLabel = NSTextField(labelWithString: "")
     private let logLabel = NSTextField(labelWithString: "")
@@ -413,6 +512,8 @@ final class MirrorController: NSObject, AVCaptureVideoDataOutputSampleBufferDele
     private var session: AVCaptureSession?
     private var videoOutput: AVCaptureVideoDataOutput?
     private var audioOutput: AVCaptureAudioDataOutput?
+    private let audioMonitor = AudioMonitor()
+    private var audioMonitorWarned = false
     private var devices: [AVCaptureDevice] = []
     private(set) var latestBuffer: CVPixelBuffer?
     private var pixelSize = CGSize.zero
@@ -424,6 +525,9 @@ final class MirrorController: NSObject, AVCaptureVideoDataOutputSampleBufferDele
     private var recordStartDate: Date?
     private var recordTimer: Timer?
     private var pollTimer: Timer?
+    private var castWindow: CastWindow?
+    private var castView: PreviewView?
+    private var escapeMonitor: Any?
 
     private let videoQueue = DispatchQueue(label: "screenlink.video")
     private let audioQueue = DispatchQueue(label: "screenlink.audio")
@@ -507,7 +611,22 @@ final class MirrorController: NSObject, AVCaptureVideoDataOutputSampleBufferDele
         zoomPopup.action = #selector(zoomChanged(_:))
         zoomPopup.selectItem(at: 0)
 
-        let topBar = NSStackView(views: [devicePopup, refreshButton, mirrorButton, zoomPopup])
+        castScreenPopup.setContentHuggingPriority(.defaultHigh, for: .horizontal)
+        for screen in NSScreen.screens { castScreenPopup.addItem(withTitle: screen.localizedName) }
+        if NSScreen.screens.count > 1 { castScreenPopup.selectItem(at: 1) }
+        else if !NSScreen.screens.isEmpty { castScreenPopup.selectItem(at: 0) }
+
+        castButton.target = self
+        castButton.action = #selector(castTapped(_:))
+        castButton.bezelStyle = .rounded
+        castButton.keyEquivalent = "f"
+        castButton.keyEquivalentModifierMask = [.command, .shift]
+
+        airplayButton.target = self
+        airplayButton.action = #selector(airplayTapped(_:))
+        airplayButton.bezelStyle = .rounded
+
+        let topBar = NSStackView(views: [devicePopup, refreshButton, mirrorButton, zoomPopup, castScreenPopup, castButton, airplayButton])
         topBar.orientation = .horizontal
         topBar.spacing = 8
         topBar.edgeInsets = NSEdgeInsets(top: 6, left: 10, bottom: 6, right: 10)
@@ -528,6 +647,9 @@ final class MirrorController: NSObject, AVCaptureVideoDataOutputSampleBufferDele
         codecPopup.action = #selector(codecChanged(_:))
 
         audioCheck.state = .on
+        monitorCheck.state = .on
+        monitorCheck.target = self
+        monitorCheck.action = #selector(monitorChanged(_:))
 
         snapshotButton.target = self
         snapshotButton.action = #selector(snapshotTapped(_:))
@@ -546,7 +668,7 @@ final class MirrorController: NSObject, AVCaptureVideoDataOutputSampleBufferDele
         recordLabel.font = NSFont.monospacedDigitSystemFont(ofSize: 11, weight: .semibold)
         recordLabel.textColor = .systemRed
 
-        let bottomBar = NSStackView(views: [recordButton, codecPopup, audioCheck, snapshotButton, infoLabel, recordLabel, folderButton])
+        let bottomBar = NSStackView(views: [recordButton, codecPopup, audioCheck, monitorCheck, snapshotButton, infoLabel, recordLabel, folderButton])
         bottomBar.orientation = .horizontal
         bottomBar.spacing = 8
         bottomBar.edgeInsets = NSEdgeInsets(top: 6, left: 10, bottom: 6, right: 10)
@@ -618,6 +740,17 @@ final class MirrorController: NSObject, AVCaptureVideoDataOutputSampleBufferDele
     }
 
     // MARK: 设备发现
+
+    /// 采集端统一按 Float32 交错取声音：一条数据既喂给实时播放，也喂给录制通道
+    static let monitorAudioSettings: [String: Any] = [
+        AVFormatIDKey: kAudioFormatLinearPCM,
+        AVSampleRateKey: 48000.0,
+        AVNumberOfChannelsKey: 2,
+        AVLinearPCMBitDepthKey: 32,
+        AVLinearPCMIsFloatKey: true,
+        AVLinearPCMIsBigEndianKey: false,
+        AVLinearPCMIsNonInterleaved: false
+    ]
 
     static func externalVideoDevices() -> [AVCaptureDevice] {
         var types: [AVCaptureDevice.DeviceType] = []
@@ -790,6 +923,7 @@ final class MirrorController: NSObject, AVCaptureVideoDataOutputSampleBufferDele
             if device.hasMediaType(.muxed) {
                 // 有线 iPad 是音视频混合设备：声音跟画面走同一个输入，直接在同一会话里取
                 let aout = AVCaptureAudioDataOutput()
+                aout.audioSettings = MirrorController.monitorAudioSettings
                 aout.setSampleBufferDelegate(self, queue: audioQueue)
                 if newSession.canAddOutput(aout) {
                     newSession.addOutput(aout)
@@ -802,6 +936,7 @@ final class MirrorController: NSObject, AVCaptureVideoDataOutputSampleBufferDele
                 if newSession.canAddInput(audioInput) {
                     newSession.addInput(audioInput)
                     let aout = AVCaptureAudioDataOutput()
+                    aout.audioSettings = MirrorController.monitorAudioSettings
                     aout.setSampleBufferDelegate(self, queue: audioQueue)
                     if newSession.canAddOutput(aout) {
                         newSession.addOutput(aout)
@@ -836,8 +971,11 @@ final class MirrorController: NSObject, AVCaptureVideoDataOutputSampleBufferDele
 
     private func stopMirroring() {
         if isRecording { stopRecording() }
+        if castWindow != nil { closeCast() }
         guard let s = session else { return }
         if s.isRunning { s.stopRunning() }
+        audioMonitor.stop()
+        audioMonitorWarned = false
         session = nil
         videoOutput = nil
         audioOutput = nil
@@ -872,7 +1010,38 @@ final class MirrorController: NSObject, AVCaptureVideoDataOutputSampleBufferDele
         if output is AVCaptureVideoDataOutput {
             handleVideo(sampleBuffer)
         } else {
-            recorder?.appendAudio(sampleBuffer)
+            handleAudio(sampleBuffer)
+        }
+    }
+
+    /// 声音两条去处：录制通道 + Mac 实时播放
+    private func handleAudio(_ sampleBuffer: CMSampleBuffer) {
+        recorder?.appendAudio(sampleBuffer)
+
+        guard monitorCheck.state == .on else {
+            audioMonitor.stop()
+            return
+        }
+        if !audioMonitor.isReady && !audioMonitor.hasFailed {
+            audioMonitor.start()
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
+                if let e = self.audioMonitor.lastError {
+                    self.log("声音播放启用失败：\(e)")
+                } else {
+                    self.log("声音从 Mac 播放中（iPad 自身被系统静音，这是 USB 音频路由的正常行为）")
+                }
+            }
+        }
+        audioMonitor.enqueue(sampleBuffer)
+    }
+
+    @objc private func monitorChanged(_ sender: Any?) {
+        if monitorCheck.state == .off {
+            audioMonitor.stop()
+            log("已关闭 Mac 端声音播放")
+        } else {
+            log("已打开 Mac 端声音播放（下一帧音频生效）")
         }
     }
 
@@ -903,10 +1072,15 @@ final class MirrorController: NSObject, AVCaptureVideoDataOutputSampleBufferDele
         if now - lastUIUpdate > 0.008 {
             lastUIUpdate = now
             DispatchQueue.main.async {
-                if self.previewView.pixelSize != CGSize(width: w, height: h) {
-                    self.previewView.pixelSize = CGSize(width: w, height: h)
+                let size = CGSize(width: w, height: h)
+                if self.previewView.pixelSize != size {
+                    self.previewView.pixelSize = size
                 }
                 self.previewView.imageLayer.contents = buffer
+                if let cast = self.castView {
+                    if cast.pixelSize != size { cast.pixelSize = size }
+                    cast.imageLayer.contents = buffer
+                }
             }
         }
         // 文字信息（帧率/丢帧）每秒刷几次就够
@@ -922,7 +1096,7 @@ final class MirrorController: NSObject, AVCaptureVideoDataOutputSampleBufferDele
     // MARK: 录制
 
     private var selectedCodec: RecordCodec {
-        RecordCodec(rawValue: codecPopup.indexOfSelectedItem) ?? .proRes4444
+        RecordCodec(rawValue: codecPopup.indexOfSelectedItem) ?? .hevcHigh
     }
 
     @objc private func codecChanged(_ sender: Any?) {}
@@ -996,6 +1170,66 @@ final class MirrorController: NSObject, AVCaptureVideoDataOutputSampleBufferDele
         }
     }
 
+    // MARK: 投屏
+
+    @objc private func castTapped(_ sender: Any?) {
+        if castWindow != nil { closeCast(); return }
+        guard latestBuffer != nil else {
+            log("还没有画面，先点「开始镜像」。")
+            NSSound.beep()
+            return
+        }
+        // 屏幕列表可能变了（插拔显示器/投影），每次点都重新取
+        let screens = NSScreen.screens
+        castScreenPopup.removeAllItems()
+        for screen in screens { castScreenPopup.addItem(withTitle: screen.localizedName) }
+        let wanted = min(max(0, castScreenPopup.indexOfSelectedItem), max(0, screens.count - 1))
+        guard screens.indices.contains(wanted) else { log("没有可用屏幕"); return }
+        let screen = screens[wanted]
+
+        let win = CastWindow(contentRect: screen.frame, styleMask: [.borderless], backing: .buffered, defer: false, screen: screen)
+        win.backgroundColor = .black
+        win.isOpaque = true
+        win.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
+        win.level = .normal
+        let v = PreviewView(frame: screen.frame)
+        v.zoom = 0
+        v.pixelSize = pixelSize
+        v.imageLayer.contents = latestBuffer
+        win.contentView = v
+        win.setFrame(screen.frame, display: true)
+        win.orderFrontRegardless()
+        win.makeKey()
+
+        castWindow = win
+        castView = v
+        castButton.title = "退出投屏"
+        if escapeMonitor == nil {
+            escapeMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
+                guard event.keyCode == 53, self?.castWindow != nil else { return event }
+                self?.closeCast()
+                return nil
+            }
+        }
+        log("已投屏到「\(screen.localizedName)」全屏显示，按 Esc 退出")
+    }
+
+    private func closeCast() {
+        castView?.imageLayer.contents = nil
+        castWindow?.orderOut(nil)
+        castWindow = nil
+        castView = nil
+        castButton.title = "投屏到屏幕"
+        log("已退出投屏")
+    }
+
+    @objc private func airplayTapped(_ sender: Any?) {
+        if let url = URL(string: "x-apple.systempreferences:com.apple.AirDrop-Handoff-Settings.extension") {
+            NSWorkspace.shared.open(url)
+        }
+        log("已打开「隔空投送与接力」：确认里面「隔空播放接收器」是开着的，然后在 iPad 控制中心点「屏幕镜像」并选中这台 Mac。注意 AirPlay 是压缩流，画质会降到 1080p 级、还带延迟。")
+    }
+
     @objc private func snapshotTapped(_ sender: Any?) {
         guard let buffer = latestBuffer else {
             log("还没有画面，无法截图。")
@@ -1033,7 +1267,7 @@ final class MirrorController: NSObject, AVCaptureVideoDataOutputSampleBufferDele
 }
 
 extension RecordCodec {
-    static func allCases() -> [RecordCodec] { [.proRes4444, .proRes422HQ, .hevc] }
+    static func allCases() -> [RecordCodec] { [.hevcHigh, .hevcSmall, .proRes422HQ, .proRes4444] }
 }
 
 // MARK: - App
