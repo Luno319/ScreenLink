@@ -528,6 +528,91 @@ final class ScreenCastRecorder: NSObject, SCRecordingOutputDelegate {
 }
 
 
+// MARK: - 无线接收（把 UxPlay 当接收后端，App 里一键开关）
+
+final class WirelessReceiver {
+    struct Failure: LocalizedError {
+        let message: String
+        var errorDescription: String? { message }
+    }
+
+    private var proc: Process?
+    private var pipe: Pipe?
+    var onLog: ((String) -> Void)?
+    var onExit: ((Int32) -> Void)?
+    private(set) var mp4Base: URL?
+    private var buffer = ""
+
+    /// 依次找：App 内置 → Homebrew (ARM) → /usr/local → PATH
+    static func findBinary() -> String? {
+        var candidates: [String] = []
+        if let res = Bundle.main.resourceURL { candidates.append(res.appendingPathComponent("uxplay").path) }
+        candidates.append("/opt/homebrew/bin/uxplay")
+        candidates.append("/usr/local/bin/uxplay")
+        for c in candidates where FileManager.default.isExecutableFile(atPath: c) { return c }
+        for dir in (ProcessInfo.processInfo.environment["PATH"] ?? "").split(separator: ":") {
+            let p = String(dir) + "/uxplay"
+            if FileManager.default.isExecutableFile(atPath: p) { return p }
+        }
+        return nil
+    }
+
+    var isRunning: Bool { proc?.isRunning ?? false }
+
+    func start(mp4Base: URL, resolution: String, fps: Int) throws {
+        guard let bin = Self.findBinary() else {
+            throw Failure(message: "没找到 uxplay 接收器内核，先装一下（见 README 的「无线接收」一节）")
+        }
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: bin)
+        p.arguments = ["-n", "ScreenLink", "-nh",
+                       "-s", resolution, "-fps", "\(fps)",
+                       "-mp4", mp4Base.path]
+        var env = ProcessInfo.processInfo.environment
+        env["GST_PLUGIN_PATH_1_0"] = ""
+        p.environment = env
+        let pp = Pipe()
+        p.standardOutput = pp
+        p.standardError = pp
+        pp.fileHandleForReading.readabilityHandler = { [weak self] h in
+            let d = h.availableData
+            if d.isEmpty { return }
+            guard let s = String(data: d, encoding: .utf8) else { return }
+            self?.ingest(s)
+        }
+        p.terminationHandler = { [weak self] proc in
+            let status = proc.terminationStatus
+            DispatchQueue.main.async { self?.onExit?(status) }
+        }
+        try p.run()
+        self.proc = p
+        self.pipe = pp
+        self.mp4Base = mp4Base
+    }
+
+    private func ingest(_ chunk: String) {
+        buffer += chunk
+        while let nl = buffer.firstIndex(of: "\n") {
+            let line = String(buffer[buffer.startIndex..<nl]).trimmingCharacters(in: .whitespaces)
+            buffer = String(buffer[buffer.index(after: nl)...])
+            guard !line.isEmpty else { continue }
+            onLog?(line)
+        }
+        if buffer.count > 4000 { buffer.removeFirst(buffer.count - 4000) }
+    }
+
+    func stop() {
+        pipe?.fileHandleForReading.readabilityHandler = nil
+        guard let p = proc, p.isRunning else { proc = nil; return }
+        p.terminate()
+        let deadline = Date().addingTimeInterval(3)
+        while p.isRunning && Date() < deadline { usleep(100_000) }
+        if p.isRunning { kill(p.processIdentifier, SIGKILL) }
+        proc = nil
+    }
+}
+
+
 // MARK: - 自测：合成帧验证编码链路
 
 func makeTestSampleBuffer(size: CGSize, pts: CMTime, phase: Int) -> CMSampleBuffer? {
@@ -590,6 +675,8 @@ final class MirrorController: NSObject, AVCaptureVideoDataOutputSampleBufferDele
     private let castButton = NSButton(title: "投屏到屏幕", target: nil, action: nil)
     private let airplayButton = NSButton(title: "AirPlay 无线", target: nil, action: nil)
     private let screenRecButton = NSButton(title: "● 录屏幕", target: nil, action: nil)
+    private let wirelessButton = NSButton(title: "无线接收", target: nil, action: nil)
+    private var receiver: WirelessReceiver?
     private let infoLabel = NSTextField(labelWithString: "未连接设备")
     private let recordLabel = NSTextField(labelWithString: "")
     private let logLabel = NSTextField(labelWithString: "")
@@ -719,7 +806,13 @@ final class MirrorController: NSObject, AVCaptureVideoDataOutputSampleBufferDele
         screenRecButton.action = #selector(screenRecTapped(_:))
         screenRecButton.bezelStyle = .rounded
 
-        let topBar = NSStackView(views: [devicePopup, refreshButton, mirrorButton, zoomPopup, castScreenPopup, castButton, airplayButton, screenRecButton])
+        wirelessButton.target = self
+        wirelessButton.action = #selector(wirelessTapped(_:))
+        wirelessButton.bezelStyle = .rounded
+        wirelessButton.keyEquivalent = "w"
+        wirelessButton.keyEquivalentModifierMask = [.command, .shift]
+
+        let topBar = NSStackView(views: [devicePopup, refreshButton, mirrorButton, zoomPopup, castScreenPopup, castButton, airplayButton, screenRecButton, wirelessButton])
         topBar.orientation = .horizontal
         topBar.spacing = 8
         topBar.edgeInsets = NSEdgeInsets(top: 6, left: 10, bottom: 6, right: 10)
@@ -1400,6 +1493,44 @@ final class MirrorController: NSObject, AVCaptureVideoDataOutputSampleBufferDele
         }
     }
 
+    @objc private func wirelessTapped(_ sender: Any?) {
+        if let r = receiver, r.isRunning {
+            stopWireless()
+        } else {
+            startWireless()
+        }
+    }
+
+    private func startWireless() {
+        let rec = WirelessReceiver()
+        rec.onLog = { [weak self] line in
+            DispatchQueue.main.async { self?.log(line) }
+        }
+        rec.onExit = { [weak self] status in
+            guard let self else { return }
+            self.log("无线接收已结束（退出码 \(status)），录制文件在 \(recordingsDirectory().path)")
+            self.receiver = nil
+            self.wirelessButton.title = "无线接收"
+        }
+        let base = recordingsDirectory().appendingPathComponent("无线录屏 \(timestampName())").path
+        do {
+            try rec.start(mp4Base: URL(fileURLWithPath: base), resolution: "1920x1080", fps: 60)
+            receiver = rec
+            wirelessButton.title = "■ 停止接收"
+            log("无线接收已开启：iPad 控制中心 →「屏幕镜像」→ 选「ScreenLink」。画面在接收窗口里，同时录到 \(base).1.H264.AAC.mp4；再点一次按钮即停止。")
+        } catch {
+            log("无线接收启动失败：\(error.localizedDescription)")
+            NSSound.beep()
+        }
+    }
+
+    private func stopWireless() {
+        receiver?.stop()
+        receiver = nil
+        wirelessButton.title = "无线接收"
+        log("无线接收已停止")
+    }
+
     @objc private func airplayTapped(_ sender: Any?) {
         if let url = URL(string: "x-apple.systempreferences:com.apple.AirDrop-Handoff-Settings.extension") {
             NSWorkspace.shared.open(url)
@@ -1440,6 +1571,7 @@ final class MirrorController: NSObject, AVCaptureVideoDataOutputSampleBufferDele
 
     func shutdown() {
         if screenRecorder != nil { stopScreenRecording() }
+        if receiver != nil { stopWireless() }
         stopMirroring()
     }
 }

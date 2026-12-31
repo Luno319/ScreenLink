@@ -1,6 +1,7 @@
 # ScreenLink — iPad 有线投屏到 Mac + 无损级录屏
 
-> **直接下载**：[最新 Release](https://github.com/Luno319/ScreenLink/releases/latest) 里的 `ScreenLink-1.0.zip`，解压后双击 `ScreenLink.app` 即可用，无需安装。
+> **直接下载**：[最新 Release](https://github.com/Luno319/ScreenLink/releases/latest) 里的 zip，解压后双击 `ScreenLink.app` 即可用，无需安装。
+> **更新记录**：见 [CHANGELOG.md](CHANGELOG.md)。
 
 一个自己跑在 Mac 上的小工具：iPad 用 **双头 Type-C 数据线** 连到 Mac 后，把 iPad 画面实时接进 Mac 的窗口（连续帧、最长 60fps），并且自带**逐帧全帧录制（ProRes + 原声）**和**无损 PNG 截图**。
 
@@ -70,7 +71,8 @@ ScreenLink/ScreenLink.app
 - 可选同步录 iPad 的声音（勾选「同时录 iPad 声音」，走 LPCM 无压缩）。
 - **声音实时播放**：不录制时 iPad 的声音也会从 Mac 扬声器出来（iPad 自身的扬声器会被系统按 USB 音频路由静音，这是 iOS 行为，接 QuickTime 也一样；勾掉「在 Mac 上播放 iPad 声音」可关）。
 - **投屏到屏幕**：把画面全屏推到指定显示器（下拉框可选，比如外接显示器 / 投影仪），按 `Esc` 退出；适合上课、演示、直播时把 iPad 放大给一屋子人看。
-- **AirPlay 无线**：一键跳到系统「隔空投送与接力」，开启「隔空播放接收器」后，在 iPad 控制中心点「屏幕镜像」就能无线投到 Mac（这条是 Apple 自己的压缩通道，画质约 1080p 级、有延迟，不能无损）。
+- **AirPlay 无线**：一键跳到系统「隔空投送与接力」，开启「隔空播放接收器」后，在 iPad 控制中心点「屏幕镜像」就能无线投到 Mac（这条是 Apple 自己的压缩通道，画质约 1080p 级、有延迟，不能无损；投过来的全屏画面可以用下面的「● 录屏幕」录下来，见第四节）。
+- **无线接收（⌘⇧W）**：把开源接收器 [UxPlay](https://github.com/FDH2/UxPlay) 当后端拉起来，让本工具自己当 AirPlay 接收端——接收窗口里直接出画面，同时把流原样写成 `无线录屏 yyyy-MM-dd HH-mm-ss.n.H264.AAC.mp4`（不二次编码）。**需要本机已装 `uxplay`，否则按钮会提示后端未就绪**，见第四节路子 B。
 - **● 录屏幕（录 Mac 自己这块屏）**：不经过 iPad 采集通道，直接录 Mac 屏幕（含系统声音），所以**系统 AirPlay 无线投到 Mac 的全屏画面也能录**。按屏幕的真实物理像素录（内置 Retina 实测 3024×1964 @60fps），HEVC + AAC 48k 双声道，文件落在 `~/Movies/ScreenLink/`；停止时会等系统把文件封装完（moov）再报「已保存」，不会留下打不开的 mov。需 macOS 15+ 与「录屏与系统录音」授权。
 - 丢帧计数显示在底部，录制中实时显示时长与文件体积。
 - 录制中关窗口 / 退出程序，会先把文件正常收尾再退出，不会留下损坏的视频。
@@ -78,7 +80,43 @@ ScreenLink/ScreenLink.app
 
 ---
 
-## 四、常见问题
+## 四、无线投屏（AirPlay）怎么录
+
+两条路，差别只在「谁当接收器」。
+
+### 路子 A：macOS 自带接收器 + 本工具「● 录屏幕」（现在就能用）
+
+1. 系统设置 → 通用 → 隔空投送与接力 → 打开「隔空播放接收器」（点本工具里的「AirPlay 无线」按钮可直接跳过去）。
+2. iPad 控制中心 → 屏幕镜像 → 选你的 Mac 名字。画面会全屏铺到 Mac 上（这是系统行为，不经过本工具）。
+3. 回到本工具，用下拉框选中刚被投满的那块屏，点「● 录屏幕」。
+
+实测成片：**3024×1964 @60fps、HEVC + AAC 48kHz 双声道、约 10 Mbps（≈1.3 MB/s）**，文件落在 `~/Movies/ScreenLink/投屏录屏 ….mov`。投屏的声音走 Mac 音频输出，会一起被录进 AAC 音轨。
+
+### 路子 B：本工具自己当接收端（「无线接收」按钮，需要 uxplay 后端）
+
+点「无线接收」后，程序会把这些位置依次找一遍 `uxplay` 二进制，找到就以子进程方式拉起：
+
+```
+ScreenLink.app/Contents/Resources/uxplay
+/opt/homebrew/bin/uxplay
+/usr/local/bin/uxplay
+PATH 里的 uxplay
+```
+
+跑起来的参数：`-n ScreenLink -nh -s 1920x1080 -fps 60 -mp4 <~/Movies/ScreenLink/无线录屏 时间戳>`。iPad 控制中心里会出现名为 **ScreenLink** 的接收端，选中即开始投；画面在接收窗口里，同时由 uxplay 直出 `无线录屏 ….n.H264.AAC.mp4`（流式落盘，不二次编码）。再点一次按钮停止。
+
+**前提**：本机得先有 UxPlay。它在 macOS 上依赖 GStreamer（+ libplist、openssl@3）：
+
+```bash
+brew install gstreamer libplist pkgconf        # 或装官方 GStreamer .pkg
+cd UxPlay && cmake . && make && sudo make install
+```
+
+> 实测记录（2026-12-31，国内网络）：UxPlay 本体能装，**卡在 GStreamer**——国内各 Homebrew 镜像的 gstreamer 包目前都返回 404，唯一有包的华为云实测约 1KB/s，ghcr 官方源在 15.9MB 处断流；官方 freedesktop 包约 1–87KB/s（runtime 157MB / devel 811MB）。所以本机状态下「无线接收」按钮会提示后端未就绪，此时用路子 A 即可。换网络（代理/公司网）后装好 GStreamer + UxPlay，本工具代码不用改，按钮直接可用。
+
+---
+
+## 五、常见问题
 
 **下拉框里没有 iPad**
 - 线只供电不传数据 → 换一根数据线（iPad Pro 的 C 口支持 USB 3，普通 USB-C 数据线就够）。
@@ -105,16 +143,23 @@ ScreenLink/ScreenLink.app
 **录屏幕的文件打不开 / 播放器报错**
 已修：停止录屏时程序会先停采集、等系统把文件尾（moov）封装完再提示「已保存」。若中途强制退出程序，最后一个文件可能不完整，删掉重录即可。
 
+**点「无线接收」提示找不到 uxplay**
+这是 UxPlay 后端没装，不是本工具的 bug：按第四节路子 B 先装 GStreamer 和 UxPlay；不想装东西就用路子 A（系统接收器 + 「● 录屏幕」），效果一样能录下来。
+
+**无线投屏上去的画面，iPad 自己的喇叭没声音**
+iOS 的行为：一接上镜像/有线通道，音频路由就交给接收端。Mac 这边是正常出声的，录屏文件里也有音轨；真要 iPad 自己响，只能在 iPad 控制中心关掉镜像。
+
 ---
 
-## 五、源码与重新编译
+## 六、源码与重新编译
 
 ```
 ScreenLink/
 ├── ScreenLink.app          # 编译好的成品（双击运行）
-├── main.swift              # 全部逻辑（AppKit + AVFoundation，约 1200 行，无第三方依赖）
+├── main.swift              # 全部逻辑（AppKit + AVFoundation + ScreenCaptureKit，约 1500 行，无第三方依赖）
 ├── Info.plist              # 应用配置（含权限用途说明）
 ├── AppIcon.icns            # 图标
+├── CHANGELOG.md            # 版本更新记录
 └── build.sh                # 重新编译脚本
 ```
 
