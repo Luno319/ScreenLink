@@ -904,7 +904,7 @@ final class MirrorController: NSObject, AVCaptureVideoDataOutputSampleBufferDele
     private let monitorCheck = NSButton(checkboxWithTitle: "在 Mac 上播放 iPad 声音", target: nil, action: nil)
     private let micCheck = NSButton(checkboxWithTitle: "加录麦克风（双音轨）", target: nil, action: nil)
     private let enhanceCheck = NSButton(checkboxWithTitle: "锐化放大", target: nil, action: nil)
-    private let autoConvertCheck = NSButton(checkboxWithTitle: "录完自动转 H.264", target: nil, action: nil)
+    private let autoConvertCheck = NSButton(checkboxWithTitle: "录完询问是否转 H.264", target: nil, action: nil)
     private let snapshotButton = NSButton(title: "截图", target: nil, action: nil)
     private let folderButton = NSButton(title: "打开录制文件夹", target: nil, action: nil)
     private let castScreenPopup = NSPopUpButton(frame: .zero, pullsDown: false)
@@ -920,6 +920,7 @@ final class MirrorController: NSObject, AVCaptureVideoDataOutputSampleBufferDele
     private var pipStartDate: Date?
     private var secondWindow: SecondMirrorWindow?
     private var autoConvertQueue: [URL] = []
+    private var shuttingDown = false
     private let infoLabel = NSTextField(labelWithString: "未连接设备")
     private let recordLabel = NSTextField(labelWithString: "")
     private let logLabel = NSTextField(labelWithString: "")
@@ -1706,7 +1707,7 @@ final class MirrorController: NSObject, AVCaptureVideoDataOutputSampleBufferDele
                     let names = urls.count == 1 ? urls[0].lastPathComponent
                         : "\(urls[0].lastPathComponent) 等 \(urls.count) 段"
                     self.log("已保存：\(names) · \(humanBytes(total))")
-                    if convert { self.autoConvert(urls) }
+                    if convert { self.askConvert(urls) }
                 }
                 self.updateInfoLabel()
                 completion?()
@@ -1714,7 +1715,34 @@ final class MirrorController: NSObject, AVCaptureVideoDataOutputSampleBufferDele
         }
     }
 
-    /// 录完自动转一份 H.264 MP4（HEVC .mov 发微信 / 投稿常被拒）
+    /// 录完问一句要不要转：转了就另存一份通用 H.264 MP4，原始 .mov 保留
+    private func askConvert(_ urls: [URL]) {
+        if shuttingDown {
+            log("程序正在退出，跳过转码询问（原始文件已保存）。")
+            return
+        }
+        let alert = NSAlert()
+        if urls.count == 1 {
+            alert.messageText = "要把「\(urls[0].lastPathComponent)」转成通用 mp4 吗？"
+        } else {
+            alert.messageText = "要把这 \(urls.count) 段录屏转成通用 mp4 吗？"
+        }
+        alert.informativeText = "原始 .mov 会保留，另转一份 H.264 + AAC 的 mp4——发微信、进剪映、投稿都不会被挑编码。转码在后台跑，可以继续用别的功能。"
+        alert.addButton(withTitle: "转成 mp4")
+        alert.addButton(withTitle: "这次不用")
+        alert.addButton(withTitle: "以后都不问")
+        switch alert.runModal() {
+        case .alertFirstButtonReturn:
+            autoConvert(urls)
+        case .alertThirdButtonReturn:
+            autoConvertCheck.state = .off
+            log("以后录完不再询问转码（想恢复就勾上「录完询问是否转 H.264」）。")
+        default:
+            log("已跳过转码，原始文件保留。")
+        }
+    }
+
+    /// 转一份 H.264 MP4（HEVC .mov 发微信 / 投稿常被拒）
     private func autoConvert(_ urls: [URL]) {
         for src in urls {
             let dst = src.deletingPathExtension().appendingPathExtension("mp4")
@@ -1970,7 +1998,7 @@ final class MirrorController: NSObject, AVCaptureVideoDataOutputSampleBufferDele
                 if let url {
                     let total = fileSize(of: url)
                     self.log("画中画成片已保存：\(url.lastPathComponent) · \(humanBytes(total))")
-                    if self.autoConvertCheck.state == .on { self.autoConvert([url]) }
+                    if self.autoConvertCheck.state == .on { self.askConvert([url]) }
                 }
                 self.updateInfoLabel()
             }
@@ -2114,6 +2142,7 @@ final class MirrorController: NSObject, AVCaptureVideoDataOutputSampleBufferDele
     }
 
     func shutdown() {
+        shuttingDown = true
         if pipRecorder != nil { stopPiP() }
         if screenRecorder != nil { stopScreenRecording() }
         if receiver != nil { stopWireless() }
