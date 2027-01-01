@@ -11,6 +11,7 @@ import QuartzCore
 import VideoToolbox
 import CoreMediaIO
 import ScreenCaptureKit
+import Carbon.HIToolbox
 
 // MARK: - iOS 屏幕采集开关（macOS 现在要求客户端显式开启）
 
@@ -149,20 +150,50 @@ enum RecordCodec: Int {
 }
 
 final class Recorder {
+    struct StartFailure: LocalizedError {
+        let message: String
+        var errorDescription: String? { message }
+    }
+
+    /// 一段文件。分段写：单段到时间或体积上限就收尾换下一段，进程被强杀最多丢最后一段
+    final class Segment {
+        let writer: AVAssetWriter
+        let video: AVAssetWriterInput
+        var audios: [AVAssetWriterInput] = []
+        let url: URL
+        var started = false
+        init(writer: AVAssetWriter, video: AVAssetWriterInput, url: URL) {
+            self.writer = writer
+            self.video = video
+            self.url = url
+        }
+    }
+
     private let lock = NSLock()
-    private var writer: AVAssetWriter?
-    private var videoInput: AVAssetWriterInput?
-    private var audioInput: AVAssetWriterInput?
-    private var sessionStarted = false
-    private(set) var url: URL?
+    private(set) var url: URL?                                   // 第一段，兼容旧调用
     private(set) var codec: RecordCodec = .hevcHigh
     private(set) var droppedFrames = 0
     private(set) var appendError: String?
+    private var size: CGSize = .zero
+    private var fps: Double = 30
+    private var audioTracks = 0
+    private var micChannels = 1
+    private var baseURL: URL?
+    private var segmentIndex = 0
+    private var current: Segment?
+    private var allSegments: [Segment] = []
+    private var segmentStart = Date()
+    /// 单段上限：10 分钟或 2GB，到任一个就先收尾换段（换段时最多少几帧）
+    var segmentMaxSeconds: Double = 600
+    var segmentMaxBytes: Int64 = 2 * 1024 * 1024 * 1024
+    var onSegmentSaved: ((URL) -> Void)?
 
     var isWriting: Bool {
         lock.lock(); defer { lock.unlock() }
-        return writer?.status == .writing
+        return current?.writer.status == .writing
     }
+
+    var currentSegmentURL: URL? { url }
 
     private static let colorProperties: [String: Any] = [
         AVVideoColorPrimariesKey: AVVideoColorPrimaries_ITU_R_709_2,
@@ -170,7 +201,7 @@ final class Recorder {
         AVVideoYCbCrMatrixKey: AVVideoYCbCrMatrix_ITU_R_709_2
     ]
 
-    private static func videoSettings(codec: RecordCodec, size: CGSize, fps: Double) throws -> [String: Any] {
+    static func videoSettingsPublic(codec: RecordCodec, size: CGSize, fps: Double) throws -> [String: Any] {
         var s: [String: Any] = [
             AVVideoCodecKey: codec.avCodec,
             AVVideoWidthKey: Int(size.width),
@@ -199,36 +230,31 @@ final class Recorder {
         return s
     }
 
-    struct StartFailure: LocalizedError {
-        let message: String
-        var errorDescription: String? { message }
+    private func segmentURL(index: Int) -> URL {
+        guard let base = baseURL, index > 0 else { return baseURL ?? url! }
+        let name = base.deletingPathExtension().lastPathComponent + "-\(index + 1)"
+        return base.deletingLastPathComponent().appendingPathComponent(name).appendingPathExtension(base.pathExtension)
     }
 
-    /// 尝试用指定编码开一个 writer；失败会抛错，调用方可以换下一个编码重试。
-    func start(url: URL, size: CGSize, codec: RecordCodec, fps: Double, withAudio: Bool) throws {
-        lock.lock(); defer { lock.unlock() }
-        guard size.width >= 2, size.height >= 2 else {
-            throw StartFailure(message: "还没收到画面，无法开始录制")
-        }
-        guard Int(size.width) % 2 == 0, Int(size.height) % 2 == 0 else {
-            throw StartFailure(message: "帧尺寸 \(Int(size.width))×\(Int(size.height)) 为奇数，编码器要求偶数分辨率")
-        }
-
-        let settings = try Recorder.videoSettings(codec: codec, size: size, fps: fps)
-        let w = try AVAssetWriter(outputURL: url, fileType: .mov)
-        let vin = AVAssetWriterInput(mediaType: .video, outputSettings: settings)
+    private func makeSegment(index: Int) throws -> Segment {
+        let u = segmentURL(index: index)
+        try? FileManager.default.removeItem(at: u)
+        let w = try AVAssetWriter(outputURL: u, fileType: .mov)
+        let vin = AVAssetWriterInput(mediaType: .video,
+                                     outputSettings: try Recorder.videoSettingsPublic(codec: codec, size: size, fps: fps))
         vin.expectsMediaDataInRealTime = true
         guard w.canAdd(vin) else {
             throw StartFailure(message: "该编码在当前分辨率下不可用：\(codec.title)")
         }
         w.add(vin)
 
-        var ain: AVAssetWriterInput?
-        if withAudio {
+        var ais: [AVAssetWriterInput] = []
+        for i in 0..<audioTracks {
+            let ch = i == 1 ? max(1, micChannels) : 2
             let audioSettings: [String: Any] = [
                 AVFormatIDKey: kAudioFormatLinearPCM,
                 AVSampleRateKey: 48000.0,
-                AVNumberOfChannelsKey: 2,
+                AVNumberOfChannelsKey: ch,
                 AVLinearPCMBitDepthKey: 16,
                 AVLinearPCMIsFloatKey: false,
                 AVLinearPCMIsBigEndianKey: false,
@@ -238,65 +264,139 @@ final class Recorder {
             input.expectsMediaDataInRealTime = true
             if w.canAdd(input) {
                 w.add(input)
-                ain = input
+                ais.append(input)
             }
         }
 
         guard w.startWriting() else {
             throw StartFailure(message: w.error?.localizedDescription ?? "开始写文件失败")
         }
+        let seg = Segment(writer: w, video: vin, url: u)
+        seg.audios = ais
+        return seg
+    }
 
-        self.writer = w
-        self.videoInput = vin
-        self.audioInput = ain
-        self.url = url
+    /// 尝试用指定编码开一个 writer；失败会抛错，调用方可以换下一个编码重试。
+    func start(url urlIn: URL, size: CGSize, codec: RecordCodec, fps: Double,
+               withAudio: Bool, micTrack: Bool = false, micChannels: Int = 1) throws {
+        lock.lock(); defer { lock.unlock() }
+        guard size.width >= 2, size.height >= 2 else {
+            throw StartFailure(message: "还没收到画面，无法开始录制")
+        }
+        guard Int(size.width) % 2 == 0, Int(size.height) % 2 == 0 else {
+            throw StartFailure(message: "帧尺寸 \(Int(size.width))×\(Int(size.height)) 为奇数，编码器要求偶数分辨率")
+        }
+
+        self.size = size
+        self.fps = fps
         self.codec = codec
-        self.sessionStarted = false
+        self.audioTracks = (withAudio ? 1 : 0) + (micTrack ? 1 : 0)
+        self.micChannels = micChannels
+        self.baseURL = urlIn
+        self.url = urlIn
+        self.segmentIndex = 0
         self.droppedFrames = 0
         self.appendError = nil
+        self.allSegments = []
+        let seg = try makeSegment(index: 0)
+        self.current = seg
+        self.allSegments.append(seg)
+        self.segmentStart = Date()
+    }
+
+    private func rolloverLocked() {
+        guard let old = current else { return }
+        old.video.markAsFinished()
+        old.audios.forEach { $0.markAsFinished() }
+        old.writer.finishWriting { [weak self] in
+            if old.writer.status == .completed { self?.onSegmentSaved?(old.url) }
+        }
+        segmentIndex += 1
+        do {
+            let next = try makeSegment(index: segmentIndex)
+            allSegments.append(next)
+            current = next
+            segmentStart = Date()
+        } catch {
+            current = nil
+            appendError = error.localizedDescription
+        }
     }
 
     func appendVideo(_ sampleBuffer: CMSampleBuffer) {
         lock.lock(); defer { lock.unlock() }
-        guard let w = writer, let vin = videoInput, w.status == .writing else { return }
-        if !sessionStarted {
-            w.startSession(atSourceTime: CMSampleBufferGetPresentationTimeStamp(sampleBuffer))
-            sessionStarted = true
+        guard let seg = current, seg.writer.status == .writing else { return }
+        let elapsed = Date().timeIntervalSince(segmentStart)
+        let bytes = fileSize(of: seg.url)
+        if elapsed > segmentMaxSeconds || bytes > segmentMaxBytes {
+            rolloverLocked()
+            guard let next = current, next.writer.status == .writing else { return }
+            appendVideo(into: next, sampleBuffer)
+            return
         }
-        guard vin.isReadyForMoreMediaData else {
+        appendVideo(into: seg, sampleBuffer)
+    }
+
+    private func appendVideo(into seg: Segment, _ sampleBuffer: CMSampleBuffer) {
+        if !seg.started {
+            seg.writer.startSession(atSourceTime: CMSampleBufferGetPresentationTimeStamp(sampleBuffer))
+            seg.started = true
+        }
+        guard seg.video.isReadyForMoreMediaData else {
             droppedFrames += 1
             return
         }
-        if !vin.append(sampleBuffer) {
+        if !seg.video.append(sampleBuffer) {
             droppedFrames += 1
-            if let e = w.error { appendError = e.localizedDescription }
+            if let e = seg.writer.error { appendError = e.localizedDescription }
         }
     }
 
-    func appendAudio(_ sampleBuffer: CMSampleBuffer) {
+    /// track 0 = iPad / 设备原声，track 1 = Mac 麦克风（讲解）
+    func appendAudio(_ sampleBuffer: CMSampleBuffer, track: Int = 0) {
         lock.lock(); defer { lock.unlock() }
-        guard let w = writer, let ain = audioInput, w.status == .writing, sessionStarted else { return }
-        guard ain.isReadyForMoreMediaData else { return }
-        _ = ain.append(sampleBuffer)
+        guard let seg = current, seg.writer.status == .writing, seg.started, track < seg.audios.count else { return }
+        let input = seg.audios[track]
+        guard input.isReadyForMoreMediaData else { return }
+        _ = input.append(sampleBuffer)
     }
 
-    func finish(_ completion: @escaping (URL?, String?) -> Void) {
+    func finish(_ completion: @escaping ([URL], String?) -> Void) {
         lock.lock()
-        let w = writer
-        let u = url
-        guard let writer = w, writer.status == .writing else {
-            writer = nil; self.writer = nil
-            lock.unlock()
-            completion(nil, appendError ?? "录制未正常开始")
-            return
-        }
-        videoInput?.markAsFinished()
-        audioInput?.markAsFinished()
+        let segs = allSegments
+        let err = appendError
+        current = nil
+        allSegments = []
         lock.unlock()
 
-        writer.finishWriting {
-            let ok = writer.status == .completed
-            completion(ok ? u : nil, ok ? nil : (writer.error?.localizedDescription ?? "写入未完成"))
+        guard !segs.isEmpty else {
+            completion([], err ?? "录制未正常开始")
+            return
+        }
+        let group = DispatchGroup()
+        let results = NSMutableArray()
+        let resultLock = NSLock()
+        for seg in segs {
+            group.enter()
+            seg.video.markAsFinished()
+            seg.audios.forEach { $0.markAsFinished() }
+            if seg.writer.status == .writing {
+                seg.writer.finishWriting {
+                    resultLock.lock()
+                    if seg.writer.status == .completed { results.add(seg.url) }
+                    resultLock.unlock()
+                    group.leave()
+                }
+            } else {
+                resultLock.lock()
+                if seg.writer.status == .completed { results.add(seg.url) }
+                resultLock.unlock()
+                group.leave()
+            }
+        }
+        group.notify(queue: .main) {
+            let urls = (results as? [URL]) ?? []
+            completion(urls, urls.isEmpty ? (err ?? "写入未完成") : err)
         }
     }
 }
@@ -372,7 +472,18 @@ final class AudioMonitor {
 // MARK: - 预览
 
 final class PreviewView: NSView {
+    /// 普通路径的图层（锐化放大 / DisplayLayer 不可用时用）
     let imageLayer = CALayer()
+    /// 默认路径：系统视频图层。直接把帧丢给它，少一次内存拷贝，60fps 更稳、颜色交系统管
+    private let videoLayer = AVSampleBufferDisplayLayer()
+    private static let sharedContext = CIContext(options: [.cacheIntermediates: false])
+    private let renderQueue = DispatchQueue(label: "screenlink.preview.render")
+    private var pool: CVPixelBufferPool?
+    private var poolSize = CGSize.zero
+    private var targetSize = CGSize.zero
+    private var busy = false
+    private(set) var displayLayerOK = true
+
     var pixelSize: CGSize = .zero {
         didSet {
             if oldValue != pixelSize {
@@ -390,10 +501,14 @@ final class PreviewView: NSView {
         wantsLayer = true
         layer?.backgroundColor = NSColor.black.cgColor
         layer?.masksToBounds = true
+        videoLayer.videoGravity = .resize
+        videoLayer.backgroundColor = NSColor.black.cgColor
         imageLayer.contentsGravity = .resize
         imageLayer.magnificationFilter = .linear
         imageLayer.minificationFilter = .trilinear
         imageLayer.backgroundColor = NSColor.black.cgColor
+        imageLayer.isHidden = true
+        layer?.addSublayer(videoLayer)
         layer?.addSublayer(imageLayer)
     }
 
@@ -404,20 +519,138 @@ final class PreviewView: NSView {
 
     override func layout() {
         super.layout()
-        guard pixelSize.width >= 2, pixelSize.height >= 2 else {
-            imageLayer.frame = bounds
+        let frame: CGRect
+        if pixelSize.width >= 2, pixelSize.height >= 2 {
+            let backing = window?.backingScaleFactor ?? 2
+            let scale: CGFloat
+            if zoom <= 0 {
+                scale = min(bounds.width / pixelSize.width, bounds.height / pixelSize.height)
+            } else {
+                scale = CGFloat(zoom) / backing
+            }
+            let w = pixelSize.width * scale
+            let h = pixelSize.height * scale
+            frame = CGRect(x: (bounds.width - w) / 2, y: (bounds.height - h) / 2, width: w, height: h)
+        } else {
+            frame = bounds
+        }
+        videoLayer.frame = frame
+        imageLayer.frame = frame
+        let backing = window?.backingScaleFactor ?? 2
+        targetSize = CGSize(width: max(2, (frame.width * backing).rounded()),
+                            height: max(2, (frame.height * backing).rounded()))
+    }
+
+    /// 把画面像素包成 DisplayLayer 能直接吃的 sample buffer（时间戳标成“立即显示”，避免按采集时钟排队）
+    static func makeDisplayBuffer(_ buffer: CVPixelBuffer) -> CMSampleBuffer? {
+        var fmt: CMFormatDescription?
+        CMVideoFormatDescriptionCreateForImageBuffer(allocator: kCFAllocatorDefault, imageBuffer: buffer,
+                                                     formatDescriptionOut: &fmt)
+        guard let fmt else { return nil }
+        var timing = CMSampleTimingInfo(duration: .invalid, presentationTimeStamp: .invalid, decodeTimeStamp: .invalid)
+        var sb: CMSampleBuffer?
+        CMSampleBufferCreateReadyWithImageBuffer(allocator: kCFAllocatorDefault, imageBuffer: buffer,
+                                                 formatDescription: fmt, sampleTiming: &timing,
+                                                 sampleBufferOut: &sb)
+        guard let sb else { return nil }
+        if let arr = CMSampleBufferGetSampleAttachmentsArray(sb, createIfNecessary: true),
+           CFArrayGetCount(arr) > 0 {
+            let raw = CFArrayGetValueAtIndex(arr, 0)
+            let dict = unsafeBitCast(raw, to: CFMutableDictionary.self)
+            let key = Unmanaged.passUnretained(kCMSampleAttachmentKey_DisplayImmediately).toOpaque()
+            CFDictionarySetValue(dict, key, Unmanaged.passUnretained(kCFBooleanTrue).toOpaque())
+        }
+        return sb
+    }
+
+    func show(pixelBuffer: CVPixelBuffer, displayBuffer: CMSampleBuffer?, enhanced: Bool) {
+        if enhanced || !displayLayerOK {
+            videoLayer.isHidden = true
+            imageLayer.isHidden = false
+            renderEnhanced(pixelBuffer)
             return
         }
-        let backing = window?.backingScaleFactor ?? 2
-        let scale: CGFloat
-        if zoom <= 0 {
-            scale = min(bounds.width / pixelSize.width, bounds.height / pixelSize.height)
-        } else {
-            scale = CGFloat(zoom) / backing
+        if videoLayer.status == .failed {
+            displayLayerOK = false
+            imageLayer.isHidden = false
+            videoLayer.isHidden = true
+            imageLayer.contents = pixelBuffer
+            return
         }
-        let w = pixelSize.width * scale
-        let h = pixelSize.height * scale
-        imageLayer.frame = CGRect(x: (bounds.width - w) / 2, y: (bounds.height - h) / 2, width: w, height: h)
+        videoLayer.isHidden = false
+        if !imageLayer.isHidden {
+            imageLayer.isHidden = true
+            imageLayer.contents = nil
+        }
+        guard let sb = displayBuffer else {
+            displayLayerOK = false
+            imageLayer.isHidden = false
+            videoLayer.isHidden = true
+            imageLayer.contents = pixelBuffer
+            return
+        }
+        videoLayer.enqueue(sb)
+    }
+
+    private func renderEnhanced(_ buffer: CVPixelBuffer) {
+        guard !busy, targetSize.width >= 2 else { return }
+        busy = true
+        let target = targetSize
+        let context = PreviewView.sharedContext
+        renderQueue.async { [weak self] in
+            guard let self else { return }
+            let src = CIImage(cvPixelBuffer: buffer)
+            let sx = target.width / src.extent.width
+            let sy = target.height / src.extent.height
+            var img = src
+            if abs(1 - sx) > 0.01 || abs(1 - sy) > 0.01 {
+                if let lanczos = CIFilter(name: "CILanczosScaleTransform", parameters: [
+                    kCIInputImageKey: src,
+                    kCIInputScaleKey: sx,
+                    kCIInputAspectRatioKey: sx > 0 ? sy / sx : 1
+                ])?.outputImage {
+                    img = lanczos
+                } else {
+                    img = src.transformed(by: CGAffineTransform(scaleX: sx, y: sy))
+                }
+                if let sharp = CIFilter(name: "CISharpenLuminance", parameters: [
+                    kCIInputImageKey: img,
+                    kCIInputSharpnessKey: 0.45
+                ])?.outputImage {
+                    img = sharp
+                }
+            }
+            let w = Int(target.width.rounded()), h = Int(target.height.rounded())
+            let out = self.outputBuffer(width: w, height: h)
+            let canvas = CGRect(x: 0, y: 0, width: CGFloat(w), height: CGFloat(h))
+            if let out {
+                context.render(img, to: out, bounds: canvas, colorSpace: CGColorSpaceCreateDeviceRGB())
+            }
+            DispatchQueue.main.async {
+                if let out { self.imageLayer.contents = out }
+                self.busy = false
+            }
+        }
+    }
+
+    private func outputBuffer(width: Int, height: Int) -> CVPixelBuffer? {
+        let size = CGSize(width: width, height: height)
+        if pool == nil || poolSize != size {
+            let attrs: [String: Any] = [
+                kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA,
+                kCVPixelBufferWidthKey as String: width,
+                kCVPixelBufferHeightKey as String: height,
+                kCVPixelBufferIOSurfacePropertiesKey as String: [:]
+            ]
+            var p: CVPixelBufferPool?
+            CVPixelBufferPoolCreate(kCFAllocatorDefault, nil, attrs as CFDictionary, &p)
+            pool = p
+            poolSize = size
+        }
+        guard let pool else { return nil }
+        var out: CVPixelBuffer?
+        guard CVPixelBufferPoolCreatePixelBuffer(kCFAllocatorDefault, pool, &out) == kCVReturnSuccess else { return nil }
+        return out
     }
 
     override func scrollWheel(with event: NSEvent) {
@@ -669,14 +902,24 @@ final class MirrorController: NSObject, AVCaptureVideoDataOutputSampleBufferDele
     private let codecPopup = NSPopUpButton(frame: .zero, pullsDown: false)
     private let audioCheck = NSButton(checkboxWithTitle: "同时录 iPad 声音", target: nil, action: nil)
     private let monitorCheck = NSButton(checkboxWithTitle: "在 Mac 上播放 iPad 声音", target: nil, action: nil)
+    private let micCheck = NSButton(checkboxWithTitle: "加录麦克风（双音轨）", target: nil, action: nil)
+    private let enhanceCheck = NSButton(checkboxWithTitle: "锐化放大", target: nil, action: nil)
+    private let autoConvertCheck = NSButton(checkboxWithTitle: "录完自动转 H.264", target: nil, action: nil)
     private let snapshotButton = NSButton(title: "截图", target: nil, action: nil)
     private let folderButton = NSButton(title: "打开录制文件夹", target: nil, action: nil)
     private let castScreenPopup = NSPopUpButton(frame: .zero, pullsDown: false)
     private let castButton = NSButton(title: "投屏到屏幕", target: nil, action: nil)
     private let airplayButton = NSButton(title: "AirPlay 无线", target: nil, action: nil)
     private let screenRecButton = NSButton(title: "● 录屏幕", target: nil, action: nil)
+    private let pipButton = NSButton(title: "● 录屏+画中画", target: nil, action: nil)
     private let wirelessButton = NSButton(title: "无线接收", target: nil, action: nil)
+    private let secondButton = NSButton(title: "第二台 iPad", target: nil, action: nil)
+    private let updateButton = NSButton(title: "检查更新", target: nil, action: nil)
     private var receiver: WirelessReceiver?
+    private var pipRecorder: Any?            // PiPScreenRecorder（macOS 15+）
+    private var pipStartDate: Date?
+    private var secondWindow: SecondMirrorWindow?
+    private var autoConvertQueue: [URL] = []
     private let infoLabel = NSTextField(labelWithString: "未连接设备")
     private let recordLabel = NSTextField(labelWithString: "")
     private let logLabel = NSTextField(labelWithString: "")
@@ -686,6 +929,8 @@ final class MirrorController: NSObject, AVCaptureVideoDataOutputSampleBufferDele
     private var session: AVCaptureSession?
     private var videoOutput: AVCaptureVideoDataOutput?
     private var audioOutput: AVCaptureAudioDataOutput?
+    private var micOutput: AVCaptureAudioDataOutput?
+    private var micChannels = 1
     private let audioMonitor = AudioMonitor()
     private var audioMonitorWarned = false
     private var devices: [AVCaptureDevice] = []
@@ -809,10 +1054,23 @@ final class MirrorController: NSObject, AVCaptureVideoDataOutputSampleBufferDele
         wirelessButton.target = self
         wirelessButton.action = #selector(wirelessTapped(_:))
         wirelessButton.bezelStyle = .rounded
-        wirelessButton.keyEquivalent = "w"
-        wirelessButton.keyEquivalentModifierMask = [.command, .shift]
 
-        let topBar = NSStackView(views: [devicePopup, refreshButton, mirrorButton, zoomPopup, castScreenPopup, castButton, airplayButton, screenRecButton, wirelessButton])
+        pipButton.target = self
+        pipButton.action = #selector(pipTapped(_:))
+        pipButton.bezelStyle = .rounded
+
+        secondButton.target = self
+        secondButton.action = #selector(secondTapped(_:))
+        secondButton.bezelStyle = .rounded
+
+        updateButton.target = self
+        updateButton.action = #selector(updateTapped(_:))
+        updateButton.bezelStyle = .rounded
+
+        let topBar = NSStackView(views: [devicePopup, refreshButton, mirrorButton, zoomPopup,
+                                         castScreenPopup, castButton,
+                                         screenRecButton, pipButton, wirelessButton, airplayButton,
+                                         secondButton, updateButton])
         topBar.orientation = .horizontal
         topBar.spacing = 8
         topBar.edgeInsets = NSEdgeInsets(top: 6, left: 10, bottom: 6, right: 10)
@@ -834,8 +1092,13 @@ final class MirrorController: NSObject, AVCaptureVideoDataOutputSampleBufferDele
 
         audioCheck.state = .on
         monitorCheck.state = .on
+        micCheck.state = .off
+        enhanceCheck.state = .off
+        autoConvertCheck.state = .on
         monitorCheck.target = self
         monitorCheck.action = #selector(monitorChanged(_:))
+        enhanceCheck.target = self
+        enhanceCheck.action = #selector(enhanceChanged(_:))
 
         snapshotButton.target = self
         snapshotButton.action = #selector(snapshotTapped(_:))
@@ -854,7 +1117,9 @@ final class MirrorController: NSObject, AVCaptureVideoDataOutputSampleBufferDele
         recordLabel.font = NSFont.monospacedDigitSystemFont(ofSize: 11, weight: .semibold)
         recordLabel.textColor = .systemRed
 
-        let bottomBar = NSStackView(views: [recordButton, codecPopup, audioCheck, monitorCheck, snapshotButton, infoLabel, recordLabel, folderButton])
+        let bottomBar = NSStackView(views: [recordButton, codecPopup, audioCheck, micCheck, monitorCheck,
+                                            enhanceCheck, autoConvertCheck, snapshotButton, infoLabel,
+                                            recordLabel, folderButton])
         bottomBar.orientation = .horizontal
         bottomBar.spacing = 8
         bottomBar.edgeInsets = NSEdgeInsets(top: 6, left: 10, bottom: 6, right: 10)
@@ -901,7 +1166,7 @@ final class MirrorController: NSObject, AVCaptureVideoDataOutputSampleBufferDele
         ])
     }
 
-    private func log(_ message: String) {
+    func log(_ message: String) {
         if Thread.isMainThread {
             logLabel.stringValue = message
         } else {
@@ -917,12 +1182,26 @@ final class MirrorController: NSObject, AVCaptureVideoDataOutputSampleBufferDele
             let dur = recordStartDate.map { Date().timeIntervalSince($0) } ?? 0
             text += "　|　录制中 \(humanTime(dur)) · \(humanBytes(size)) · \(r.codec.title)"
         }
+        if let pip = pipRecorder as? PiPScreenRecorder {
+            let dur = pipStartDate.map { Date().timeIntervalSince($0) } ?? 0
+            text += "　|　画中画录制中 \(humanTime(dur)) · \(humanBytes(fileSize(of: pip.url)))"
+        }
         infoLabel.stringValue = text
         if let r = recorder, r.droppedFrames > 0 {
             recordLabel.stringValue = "● REC 丢帧 \(r.droppedFrames)"
         } else {
             recordLabel.stringValue = recorder == nil ? "" : "● REC"
         }
+    }
+
+    /// 录制前/录制中的磁盘余量（字节）
+    static func freeDiskBytes() -> Int64? {
+        let dir = recordingsDirectory()
+        let v = try? dir.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey])
+        if let c = v?.volumeAvailableCapacityForImportantUsage { return c }
+        if let attrs = try? FileManager.default.attributesOfFileSystem(forPath: dir.path),
+           let free = attrs[.systemFreeSize] as? NSNumber { return free.int64Value }
+        return nil
     }
 
     // MARK: 设备发现
@@ -975,6 +1254,30 @@ final class MirrorController: NSObject, AVCaptureVideoDataOutputSampleBufferDele
         }
         let discovery = AVCaptureDevice.DiscoverySession(deviceTypes: types, mediaType: .audio, position: .unspecified)
         return discovery.devices.first
+    }
+
+    /// 内置麦克风（macOS 14 起用 .microphone，之前用 .builtInMicrophone）
+    static func builtInMicrophone() -> AVCaptureDevice? {
+        var types: [AVCaptureDevice.DeviceType] = []
+        if #available(macOS 14.0, *) {
+            types = [.microphone]
+        } else {
+            types = [.builtInMicrophone]
+        }
+        let found = AVCaptureDevice.DiscoverySession(deviceTypes: types, mediaType: .audio, position: .unspecified).devices
+        if let d = found.first { return d }
+        return AVCaptureDevice.default(for: .audio)
+    }
+
+    /// 设备原生声道数（麦克风常见是 1 声道，按真实值建音轨才不会写失败）
+    static func channelCount(of device: AVCaptureDevice) -> Int {
+        for f in device.formats {
+            if let asbd = CMAudioFormatDescriptionGetStreamBasicDescription(f.formatDescription)?.pointee {
+                let ch = Int(asbd.mChannelsPerFrame)
+                if ch > 0 { return max(1, min(2, ch)) }
+            }
+        }
+        return 1
     }
 
     private func observeDeviceNotifications() {
@@ -1131,6 +1434,36 @@ final class MirrorController: NSObject, AVCaptureVideoDataOutputSampleBufferDele
                 }
             }
 
+            // 麦克风另开一条音频输入 → 独立音轨（讲课时后期能单独调人声）
+            var micOut: AVCaptureAudioDataOutput?
+            if micCheck.state == .on {
+                if let mic = MirrorController.builtInMicrophone(),
+                   let micInput = try? AVCaptureDeviceInput(device: mic),
+                   newSession.canAddInput(micInput) {
+                    newSession.addInput(micInput)
+                    let mch = MirrorController.channelCount(of: mic)
+                    micChannels = mch
+                    let mout = AVCaptureAudioDataOutput()
+                    mout.audioSettings = [
+                        AVFormatIDKey: kAudioFormatLinearPCM,
+                        AVSampleRateKey: 48000.0,
+                        AVNumberOfChannelsKey: mch,
+                        AVLinearPCMBitDepthKey: 32,
+                        AVLinearPCMIsFloatKey: true,
+                        AVLinearPCMIsBigEndianKey: false,
+                        AVLinearPCMIsNonInterleaved: false
+                    ]
+                    mout.setSampleBufferDelegate(self, queue: audioQueue)
+                    if newSession.canAddOutput(mout) {
+                        newSession.addOutput(mout)
+                        mout.connection(with: .audio)?.isEnabled = true
+                        micOut = mout
+                    }
+                } else {
+                    log("没找到可用的麦克风，本次只录 iPad 原声（检查 系统设置 → 隐私与安全性 → 麦克风）。")
+                }
+            }
+
             newSession.commitConfiguration()
             newSession.startRunning()
 
@@ -1139,6 +1472,7 @@ final class MirrorController: NSObject, AVCaptureVideoDataOutputSampleBufferDele
             self.loggedNativeCheck = false
             self.videoOutput = out
             self.audioOutput = audio
+            self.micOutput = micOut
             mirrorButton.title = "停止镜像"
             receivedFrame = false
             DispatchQueue.main.asyncAfter(deadline: .now() + 4.0) { [weak self] in
@@ -1157,6 +1491,7 @@ final class MirrorController: NSObject, AVCaptureVideoDataOutputSampleBufferDele
 
     private func stopMirroring() {
         if isRecording { stopRecording() }
+        if pipRecorder != nil { stopPiP() }
         if castWindow != nil { closeCast() }
         guard let s = session else { return }
         if s.isRunning { s.stopRunning() }
@@ -1165,7 +1500,7 @@ final class MirrorController: NSObject, AVCaptureVideoDataOutputSampleBufferDele
         session = nil
         videoOutput = nil
         audioOutput = nil
-        previewView.imageLayer.contents = nil
+        micOutput = nil
         previewView.pixelSize = .zero
         pixelSize = .zero
         latestBuffer = nil
@@ -1195,14 +1530,22 @@ final class MirrorController: NSObject, AVCaptureVideoDataOutputSampleBufferDele
     func captureOutput(_ output: AVCaptureOutput, didOutput sampleBuffer: CMSampleBuffer, from connection: AVCaptureConnection) {
         if output is AVCaptureVideoDataOutput {
             handleVideo(sampleBuffer)
+        } else if let mic = micOutput, output === mic {
+            handleMic(sampleBuffer)
         } else {
             handleAudio(sampleBuffer)
         }
     }
 
-    /// 声音两条去处：录制通道 + Mac 实时播放
+    /// 麦克风：只进录制（第 2 条音轨），不往扬声器回放，否则会啸叫
+    private func handleMic(_ sampleBuffer: CMSampleBuffer) {
+        recorder?.appendAudio(sampleBuffer, track: 1)
+    }
+
+    /// 设备原声：录制第 1 条音轨 + Mac 实时播放 + 画中画录制
     private func handleAudio(_ sampleBuffer: CMSampleBuffer) {
-        recorder?.appendAudio(sampleBuffer)
+        recorder?.appendAudio(sampleBuffer, track: 0)
+        (pipRecorder as? PiPScreenRecorder)?.appendPadAudio(sampleBuffer)
 
         guard monitorCheck.state == .on else {
             audioMonitor.stop()
@@ -1254,18 +1597,20 @@ final class MirrorController: NSObject, AVCaptureVideoDataOutputSampleBufferDele
             }
         }
 
-        // 预览：每一帧都上屏（不再限流，否则看起来像"一帧帧截图"）
+        // 预览：每个画面像素包成一次 sample buffer，两条渲染路径共用
         if now - lastUIUpdate > 0.008 {
             lastUIUpdate = now
+            let displayBuffer = PreviewView.makeDisplayBuffer(buffer)
+            let enhanced = enhanceCheck.state == .on
             DispatchQueue.main.async {
                 let size = CGSize(width: w, height: h)
                 if self.previewView.pixelSize != size {
                     self.previewView.pixelSize = size
                 }
-                self.previewView.imageLayer.contents = buffer
+                self.previewView.show(pixelBuffer: buffer, displayBuffer: displayBuffer, enhanced: enhanced)
                 if let cast = self.castView {
                     if cast.pixelSize != size { cast.pixelSize = size }
-                    cast.imageLayer.contents = buffer
+                    cast.show(pixelBuffer: buffer, displayBuffer: displayBuffer, enhanced: enhanced)
                 }
             }
         }
@@ -1297,6 +1642,15 @@ final class MirrorController: NSObject, AVCaptureVideoDataOutputSampleBufferDele
             NSSound.beep()
             return
         }
+        if let free = MirrorController.freeDiskBytes(), free < 1_500_000_000 {
+            log("磁盘只剩 \(humanBytes(free))，先腾出空间再录（至少留 1.5GB），否则可能录到一半写满。")
+            NSSound.beep()
+            return
+        }
+        let micOn = micCheck.state == .on && micOutput != nil
+        if micCheck.state == .on && micOutput == nil {
+            log("这次会话没接上麦克风（需要在「开始镜像」之前勾选），本次只录 iPad 原声。")
+        }
         let fps = max(24, measuredFPS > 1 ? measuredFPS : 30)
         let size = pixelSize
         var codecs: [RecordCodec] = [selectedCodec]
@@ -1308,13 +1662,19 @@ final class MirrorController: NSObject, AVCaptureVideoDataOutputSampleBufferDele
             let url = dir.appendingPathComponent("iPad 录屏 \(timestampName())\(codec.fileExtension)")
             let r = Recorder()
             do {
-                try r.start(url: url, size: size, codec: codec, fps: fps, withAudio: audioCheck.state == .on)
+                try r.start(url: url, size: size, codec: codec, fps: fps,
+                            withAudio: audioCheck.state == .on,
+                            micTrack: micOn, micChannels: micChannels)
+                r.onSegmentSaved = { [weak self] u in
+                    DispatchQueue.main.async { self?.log("分段已收尾：\(u.lastPathComponent)") }
+                }
                 recorder = r
                 recordStartDate = Date()
                 recordButton.title = "■ 停止录制"
                 recordLabel.stringValue = "● REC"
                 startRecordTimer()
-                log("开始录制：\(url.lastPathComponent)（\(codec.title)，\(Int(size.width))×\(Int(size.height))）")
+                let tracks = (audioCheck.state == .on ? 1 : 0) + (micOn ? 1 : 0)
+                log("开始录制：\(url.lastPathComponent)（\(codec.title)，\(Int(size.width))×\(Int(size.height))，音轨 \(tracks) 条）")
                 updateInfoLabel()
                 return
             } catch {
@@ -1336,12 +1696,17 @@ final class MirrorController: NSObject, AVCaptureVideoDataOutputSampleBufferDele
         recordStartDate = nil
         recordButton.title = "● 开始录制"
         recordLabel.stringValue = ""
-        r.finish { url, error in
+        let convert = autoConvertCheck.state == .on
+        r.finish { urls, error in
             DispatchQueue.main.async {
-                if let url {
-                    self.log("已保存：\(url.lastPathComponent) · \(humanBytes(fileSize(of: url)))")
-                } else {
+                if urls.isEmpty {
                     self.log("录制结束但有错误：\(error ?? "未知")")
+                } else {
+                    let total = urls.reduce(Int64(0)) { $0 + fileSize(of: $1) }
+                    let names = urls.count == 1 ? urls[0].lastPathComponent
+                        : "\(urls[0].lastPathComponent) 等 \(urls.count) 段"
+                    self.log("已保存：\(names) · \(humanBytes(total))")
+                    if convert { self.autoConvert(urls) }
                 }
                 self.updateInfoLabel()
                 completion?()
@@ -1349,10 +1714,36 @@ final class MirrorController: NSObject, AVCaptureVideoDataOutputSampleBufferDele
         }
     }
 
+    /// 录完自动转一份 H.264 MP4（HEVC .mov 发微信 / 投稿常被拒）
+    private func autoConvert(_ urls: [URL]) {
+        for src in urls {
+            let dst = src.deletingPathExtension().appendingPathExtension("mp4")
+            log("正在后台转 H.264：\(dst.lastPathComponent)（原文件保留，可以继续用）")
+            Transcoder.transcode(source: src, destination: dst) { [weak self] out, err in
+                guard let self else { return }
+                if let out {
+                    self.log("转码完成：\(out.lastPathComponent) · \(humanBytes(fileSize(of: out)))")
+                } else {
+                    self.log("转码失败（原文件仍在）：\(err ?? "未知")")
+                }
+            }
+        }
+    }
+
     private func startRecordTimer() {
         recordTimer?.invalidate()
         recordTimer = Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { [weak self] _ in
-            self?.updateInfoLabel()
+            guard let self else { return }
+            self.updateInfoLabel()
+            // 磁盘保护：录制中余量见底就自动收尾，避免写满系统盘
+            if self.recorder != nil, let free = MirrorController.freeDiskBytes(), free < 400_000_000 {
+                self.log("磁盘只剩 \(humanBytes(free))，已自动停止录制并收尾文件。")
+                self.stopRecording()
+            }
+            if self.pipRecorder != nil, let free = MirrorController.freeDiskBytes(), free < 400_000_000 {
+                self.log("磁盘只剩 \(humanBytes(free))，已自动停止画中画录制。")
+                self.stopPiP()
+            }
         }
     }
 
@@ -1381,7 +1772,10 @@ final class MirrorController: NSObject, AVCaptureVideoDataOutputSampleBufferDele
         let v = PreviewView(frame: screen.frame)
         v.zoom = 0
         v.pixelSize = pixelSize
-        v.imageLayer.contents = latestBuffer
+        if let latest = latestBuffer {
+            v.show(pixelBuffer: latest, displayBuffer: PreviewView.makeDisplayBuffer(latest),
+                   enhanced: enhanceCheck.state == .on)
+        }
         win.contentView = v
         win.setFrame(screen.frame, display: true)
         win.orderFrontRegardless()
@@ -1401,7 +1795,6 @@ final class MirrorController: NSObject, AVCaptureVideoDataOutputSampleBufferDele
     }
 
     private func closeCast() {
-        castView?.imageLayer.contents = nil
         castWindow?.orderOut(nil)
         castWindow = nil
         castView = nil
@@ -1493,6 +1886,157 @@ final class MirrorController: NSObject, AVCaptureVideoDataOutputSampleBufferDele
         }
     }
 
+    // MARK: 锐化放大
+
+    @objc private func enhanceChanged(_ sender: Any?) {
+        if enhanceCheck.state == .on {
+            log("已开启锐化放大：放大档位改用 Lanczos 重采样 + 轻度锐化，文字边缘更清楚（1:1 时没有变化）。")
+        } else {
+            log("已关闭锐化放大，回到系统视频图层直通（更省电、延迟更低）。")
+        }
+    }
+
+    // MARK: 录屏 + iPad 画中画
+
+    @objc private func pipTapped(_ sender: Any?) {
+        if pipRecorder != nil { stopPiP(); return }
+        guard #available(macOS 15.0, *) else {
+            log("画中画录制需要 macOS 15 以上。")
+            return
+        }
+        if isRecording {
+            log("正在单独录 iPad，先停掉再开画中画录制（两个录制会抢磁盘）。")
+            NSSound.beep()
+            return
+        }
+        if let free = MirrorController.freeDiskBytes(), free < 1_500_000_000 {
+            log("磁盘只剩 \(humanBytes(free))，先腾空间（至少 1.5GB）。")
+            NSSound.beep()
+            return
+        }
+        startPiP()
+    }
+
+    @available(macOS 15.0, *)
+    private func startPiP() {
+        if !CGPreflightScreenCaptureAccess() { CGRequestScreenCaptureAccess() }
+        let screens = NSScreen.screens
+        let idx = min(max(0, castScreenPopup.indexOfSelectedItem), max(0, screens.count - 1))
+        let targetID = screens.indices.contains(idx)
+            ? (screens[idx].deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?.uint32Value
+            : nil
+        let codec = selectedCodec
+        let url = recordingsDirectory().appendingPathComponent("投屏画中画 \(timestampName()).mov")
+        let fps = 60.0
+        log("正在准备画中画录制…（屏幕 + 右下角 iPad 小窗，合成一路）")
+        Task { [weak self] in
+            guard let self else { return }
+            do {
+                let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
+                let display = content.displays.first { $0.displayID == targetID } ?? content.displays.first
+                guard let display else { throw Recorder.StartFailure(message: "系统没给出可录的显示器") }
+                let rec = PiPScreenRecorder()
+                rec.onEvent = { [weak self] msg in DispatchQueue.main.async { self?.log(msg) } }
+                rec.iPadFrameProvider = { [weak self] in self?.latestBuffer }
+                try await rec.start(display: display, codec: codec, url: url, fps: fps)
+                await MainActor.run {
+                    self.pipRecorder = rec
+                    self.pipStartDate = Date()
+                    self.pipButton.title = "■ 停止画中画"
+                    self.startRecordTimer()
+                    let name = screens.indices.contains(idx) ? screens[idx].localizedName : "屏幕"
+                    self.log("画中画录制中：「\(name)」整屏 + iPad 小窗（\(Int(rec.pipWidthFraction * 100))%）→ \(url.lastPathComponent)")
+                }
+            } catch {
+                await MainActor.run { self.log("画中画录制启动失败：\(error.localizedDescription)") }
+            }
+        }
+    }
+
+    private func stopPiP() {
+        guard #available(macOS 15.0, *), let rec = pipRecorder as? PiPScreenRecorder else {
+            pipRecorder = nil
+            pipButton.title = "● 录屏+画中画"
+            return
+        }
+        let url = rec.url
+        pipRecorder = nil
+        pipStartDate = nil
+        pipButton.title = "● 录屏+画中画"
+        Task {
+            await rec.stop()
+            await MainActor.run { [weak self] in
+                guard let self else { return }
+                if let url {
+                    let total = fileSize(of: url)
+                    self.log("画中画成片已保存：\(url.lastPathComponent) · \(humanBytes(total))")
+                    if self.autoConvertCheck.state == .on { self.autoConvert([url]) }
+                }
+                self.updateInfoLabel()
+            }
+        }
+    }
+
+    // MARK: 第二台 iPad
+
+    @objc private func secondTapped(_ sender: Any?) {
+        if let w = secondWindow {
+            w.close()
+            secondWindow = nil
+            log("已关闭第二台 iPad 窗口")
+            return
+        }
+        let others = devices.filter { $0.uniqueID != currentDevice?.uniqueID }
+        guard let target = others.first else {
+            log("只看到一台设备。第二台窗口需要再接一台 iPad / iPhone（插上后点「刷新设备」）。")
+            NSSound.beep()
+            return
+        }
+        let w = SecondMirrorWindow(device: target)
+        w.onLog = { [weak self] msg in self?.log(msg) }
+        w.window.makeKeyAndOrderFront(nil)
+        secondWindow = w
+        log("已为「\(target.localizedName)」开第二个窗口，它自己录自己的文件（iPad2 前缀）。")
+    }
+
+    // MARK: 检查更新
+
+    @objc private func updateTapped(_ sender: Any?) {
+        log("正在向 GitHub 查询最新版本…")
+        UpdateChecker.check { [weak self] result, error in
+            guard let self else { return }
+            guard let result else {
+                self.log("检查更新失败：\(error ?? "未知原因")")
+                return
+            }
+            if result.isNewer {
+                self.log("发现新版本 \(result.latest)（当前 \(UpdateChecker.currentVersion)）。")
+                let alert = NSAlert()
+                alert.messageText = "有新版本 \(result.latest)"
+                alert.informativeText = "当前版本 \(UpdateChecker.currentVersion)。要不要打开下载页面？"
+                alert.addButton(withTitle: "打开下载页")
+                alert.addButton(withTitle: "以后再说")
+                if alert.runModal() == .alertFirstButtonReturn, let page = result.pageURL {
+                    NSWorkspace.shared.open(page)
+                }
+            } else {
+                self.log("已是最新版本（\(UpdateChecker.currentVersion)）。")
+            }
+        }
+    }
+
+    // MARK: 菜单/热键入口
+
+    func toggleRecordFromMenu() {
+        if isRecording { stopRecording() } else { startRecording() }
+    }
+
+    func toggleMirrorFromMenu() {
+        if session?.isRunning == true { stopMirroring(); log("已停止镜像") } else { startSelected() }
+    }
+
+    func snapshotFromMenu() { snapshotTapped(nil) }
+
     @objc private func wirelessTapped(_ sender: Any?) {
         if let r = receiver, r.isRunning {
             stopWireless()
@@ -1570,8 +2114,10 @@ final class MirrorController: NSObject, AVCaptureVideoDataOutputSampleBufferDele
     }
 
     func shutdown() {
+        if pipRecorder != nil { stopPiP() }
         if screenRecorder != nil { stopScreenRecording() }
         if receiver != nil { stopWireless() }
+        if let w = secondWindow { w.close(); secondWindow = nil }
         stopMirroring()
     }
 }
@@ -1582,9 +2128,11 @@ extension RecordCodec {
 
 // MARK: - App
 
-final class AppDelegate: NSObject, NSApplicationDelegate {
+final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var window: NSWindow?
     private var controller: MirrorController?
+    private var statusItem: NSStatusItem?
+    private var didAutoCheckUpdate = false
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         buildMenu()
@@ -1593,25 +2141,99 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         self.controller = controller
 
         let visible = NSScreen.main?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
-        let w = min(1040, max(760, visible.width - 80))
-        let h = min(760, max(520, visible.height - 80))
+        let w = min(1120, max(820, visible.width - 80))
+        let h = min(780, max(540, visible.height - 80))
         let window = NSWindow(
             contentRect: NSRect(x: 0, y: 0, width: w, height: h),
             styleMask: [.titled, .closable, .miniaturizable, .resizable],
             backing: .buffered,
             defer: false
         )
-        window.title = "ScreenLink — iPad 有线投屏 / 无损级录屏"
+        window.title = "ScreenLink \(UpdateChecker.currentVersion) — iPad 投屏 / 无损级录屏"
         window.contentView = controller.rootView
-        window.minSize = NSSize(width: 720, height: 460)
+        window.minSize = NSSize(width: 780, height: 470)
         window.center()
         window.makeKeyAndOrderFront(nil)
         self.window = window
 
+        buildStatusItem()
+        registerHotKeys()
+
+        NSApp.activate(ignoringOtherApps: true)
+
+        // 启动后静默查一次新版（api.github.com 通常比网页通）
+        DispatchQueue.main.asyncAfter(deadline: .now() + 4.0) { [weak self] in
+            guard let self, !self.didAutoCheckUpdate else { return }
+            self.didAutoCheckUpdate = true
+            UpdateChecker.check { result, _ in
+                guard let result, result.isNewer else { return }
+                self.controller?.log("发现新版本 \(result.latest)（当前 \(UpdateChecker.currentVersion)），点「检查更新」可打开下载页。")
+            }
+        }
+    }
+
+    // MARK: 菜单栏常驻
+
+    private func buildStatusItem() {
+        let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
+        item.button?.title = "◉"
+        item.button?.toolTip = "ScreenLink"
+        let menu = NSMenu()
+        menu.delegate = self
+        menu.addItem(withTitle: "显示主窗口", action: #selector(showWindow(_:)), keyEquivalent: "")
+        menu.addItem(.separator())
+        menu.addItem(withTitle: "开始 / 停止录制　⌘⇧R", action: #selector(menuToggleRecord(_:)), keyEquivalent: "")
+        menu.addItem(withTitle: "开始 / 停止镜像　⌘⇧M", action: #selector(menuToggleMirror(_:)), keyEquivalent: "")
+        menu.addItem(withTitle: "截图　⌘⇧S", action: #selector(menuSnapshot(_:)), keyEquivalent: "")
+        menu.addItem(.separator())
+        menu.addItem(withTitle: "打开录制文件夹", action: #selector(menuOpenFolder(_:)), keyEquivalent: "")
+        menu.addItem(.separator())
+        menu.addItem(withTitle: "退出 ScreenLink", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "")
+        for mi in menu.items { mi.target = (mi.action == #selector(NSApplication.terminate(_:)) ? nil : self) }
+        item.menu = menu
+        statusItem = item
+    }
+
+    func menuWillOpen(_ menu: NSMenu) {
+        let recording = controller?.isRecordingActive == true
+        for item in menu.items {
+            if item.action == #selector(menuToggleRecord(_:)) {
+                item.title = recording ? "停止录制　⌘⇧R" : "开始录制　⌘⇧R"
+            }
+        }
+        statusItem?.button?.title = recording ? "◉ REC" : "◉"
+    }
+
+    private func registerHotKeys() {
+        // 全局热键走 Carbon：不需要辅助功能权限，任何 App 在前台都能按
+        HotKeyCenter.shared.register(keyCode: UInt32(kVK_ANSI_R), modifiers: UInt32(cmdKey | shiftKey)) { [weak self] in
+            self?.controller?.toggleRecordFromMenu()
+        }
+        HotKeyCenter.shared.register(keyCode: UInt32(kVK_ANSI_M), modifiers: UInt32(cmdKey | shiftKey)) { [weak self] in
+            self?.controller?.toggleMirrorFromMenu()
+        }
+        HotKeyCenter.shared.register(keyCode: UInt32(kVK_ANSI_S), modifiers: UInt32(cmdKey | shiftKey)) { [weak self] in
+            self?.controller?.snapshotFromMenu()
+        }
+    }
+
+    @objc private func showWindow(_ sender: Any?) {
+        window?.makeKeyAndOrderFront(nil)
         NSApp.activate(ignoringOtherApps: true)
     }
 
-    func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { true }
+    @objc private func menuToggleRecord(_ sender: Any?) { controller?.toggleRecordFromMenu() }
+    @objc private func menuToggleMirror(_ sender: Any?) { controller?.toggleMirrorFromMenu() }
+    @objc private func menuSnapshot(_ sender: Any?) { controller?.snapshotFromMenu() }
+    @objc private func menuOpenFolder(_ sender: Any?) { NSWorkspace.shared.open(recordingsDirectory()) }
+
+    /// 关窗口不退出，程序留在菜单栏（点 ◉ 还能继续录）
+    func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
+
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        if !flag { window?.makeKeyAndOrderFront(nil) }
+        return true
+    }
 
     func applicationWillTerminate(_ notification: Notification) {
         controller?.shutdown()
@@ -1672,7 +2294,7 @@ if CommandLine.arguments.contains("--selftest") {
         let sem = DispatchSemaphore(value: 0)
         var resultURL: URL?
         var resultErr: String?
-        r.finish { u, e in resultURL = u; resultErr = e; sem.signal() }
+        r.finish { us, e in resultURL = us.first; resultErr = e; sem.signal() }
         sem.wait()
         if let u = resultURL {
             let asset = AVURLAsset(url: u)
