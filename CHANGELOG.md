@@ -1,5 +1,13 @@
 # 更新记录
 
+## 未发版补充 — 2027-01-02
+
+「无线接收」的后端补齐了，按钮从「点了报错」变成真能用。
+
+- 本机装好 GStreamer 1.28.10（Homebrew 瓶装包，一次装全）+ libplist 2.9.1，UxPlay 1.74 从源码编译通过，产物 4958808 字节，装到 `/opt/homebrew/bin/uxplay`（ScreenLink 的第二个查找路径，不用改代码）。
+- 实测：App 里点「无线接收」→ uxplay 以子进程拉起（`-n ScreenLink -nh -s 1920x1080 -fps 60 -mp4 …无线录屏 时间戳`）→ Bonjour 上出现 `_airplay._tcp` 服务「ScreenLink」→ 按钮变成「■ 停止接收」，日志写出目标 mp4 路径。
+- 仓库新增 `tools/build-uxplay.sh`：一条命令装依赖 + 编译 + 安装，换机器也能复现。
+
 ## v1.6.1 — 2027-01-02
 
 界面重做：把挤成一排的按钮按用途分组成卡片，一眼能看出哪块管什么。

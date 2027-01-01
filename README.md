@@ -164,14 +164,22 @@ PATH 里的 uxplay
 
 跑起来的参数：`-n ScreenLink -nh -s 1920x1080 -fps 60 -mp4 <~/Movies/ScreenLink/无线录屏 时间戳>`。iPad 控制中心里会出现名为 **ScreenLink** 的接收端，选中即开始投；画面在接收窗口里，同时由 uxplay 直出 `无线录屏 ….n.H264.AAC.mp4`（流式落盘，不二次编码）。再点一次按钮停止。
 
-**前提**：本机得先有 UxPlay。它在 macOS 上依赖 GStreamer（+ libplist、openssl@3）：
+**前提**：本机得先有 UxPlay。一条命令搞定（仓库里现成的脚本）：
 
 ```bash
-brew install gstreamer libplist pkgconf        # 或装官方 GStreamer .pkg
-cd UxPlay && cmake . && make && sudo make install
+./tools/build-uxplay.sh
 ```
 
-> 实测记录（2026-12-31，国内网络）：UxPlay 本体能装，**卡在 GStreamer**——国内各 Homebrew 镜像的 gstreamer 包目前都返回 404，唯一有包的华为云实测约 1KB/s，ghcr 官方源在 15.9MB 处断流；官方 freedesktop 包约 1–87KB/s（runtime 157MB / devel 811MB）。所以本机状态下「无线接收」按钮会提示后端未就绪，此时用路子 A 即可。换网络（代理/公司网）后装好 GStreamer + UxPlay，本工具代码不用改，按钮直接可用。
+它做的就是：`brew install cmake pkgconf gstreamer libplist` → 拉 UxPlay 源码 → cmake 编译 → 装到 `/opt/homebrew/bin/uxplay`。手工等价步骤：
+
+```bash
+brew install cmake pkgconf gstreamer libplist
+git clone https://github.com/FDH2/UxPlay.git && cd UxPlay
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release && cmake --build build -j
+sudo install -m 755 build/uxplay /opt/homebrew/bin/uxplay
+```
+
+> 实测记录（2027-01-02，本机）：`brew install gstreamer` 现在是一次装全（1.28.10_2，瓶装包，不用编译），配合 libplist 2.9.1 + cmake，UxPlay 1.74 编译通过，产物 4958808 字节。App 点「无线接收」后实测：uxplay 以子进程拉起（参数与上面列表一致），Bonjour 上出现名为 **ScreenLink** 的 `_airplay._tcp` 服务，iPad 镜像列表里能直接看到并选中。注意 GStreamer 依赖较多（安装体积几百 MB），首次装会拉一堆依赖。
 
 ---
 
@@ -203,6 +211,8 @@ cd UxPlay && cmake . && make && sudo make install
 已修：停止录屏时程序会先停采集、等系统把文件尾（moov）封装完再提示「已保存」。若中途强制退出程序，最后一个文件可能不完整，删掉重录即可。
 
 **点「无线接收」提示找不到 uxplay**
+
+先跑 `./tools/build-uxplay.sh`（见第四节路子 B）。装好后不用重启 ScreenLink，再点一次按钮即可。
 这是 UxPlay 后端没装，不是本工具的 bug：按第四节路子 B 先装 GStreamer 和 UxPlay；不想装东西就用路子 A（系统接收器 + 「● 录屏幕」），效果一样能录下来。
 
 **v1.4 的新按钮都在哪 / 快捷键是什么**
