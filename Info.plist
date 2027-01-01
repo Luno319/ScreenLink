@@ -17,21 +17,21 @@
 	<key>CFBundlePackageType</key>
 	<string>APPL</string>
 	<key>CFBundleShortVersionString</key>
-	<string>1.5.0</string>
+	<string>1.5.1</string>
 	<key>CFBundleVersion</key>
-	<string>6</string>
+	<string>7</string>
 	<key>LSApplicationCategoryType</key>
 	<string>public.app-category.video</string>
 	<key>LSMinimumSystemVersion</key>
 	<string>13.0</string>
 	<key>NSCameraUsageDescription</key>
-	<string>用于接收通过 USB-C 连接的 iPad 画面信号（iPad 屏幕采集设备被系统归类为摄像头）。</string>
+	<string>用于接收通过 USB-C 连接的 iPhone / iPad 画面信号（屏幕采集设备被系统归类为摄像头）。</string>
 	<key>NSCameraUseContinuityCameraDeviceType</key>
 	<true/>
 	<key>NSHighResolutionCapable</key>
 	<true/>
 	<key>NSMicrophoneUsageDescription</key>
-	<string>用于在录屏时同步录制 iPad 的声音。</string>
+	<string>用于在录屏时同步录制 iPhone / iPad 的声音。</string>
 	<key>NSPrincipalClass</key>
 	<string>NSApplication</string>
 </dict>

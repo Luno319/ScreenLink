@@ -798,6 +798,17 @@ final class PreviewView: NSView {
         return out
     }
 
+    /// 双击画面（主窗口里用来切换全屏看画面；全屏窗口里双击用来退出）
+    var onDoubleClick: (() -> Void)?
+
+    override func mouseDown(with event: NSEvent) {
+        if event.clickCount == 2 {
+            onDoubleClick?()
+            return
+        }
+        super.mouseDown(with: event)
+    }
+
     override func scrollWheel(with event: NSEvent) {
         let backing = window?.backingScaleFactor ?? 2
         var current = zoom
@@ -1090,6 +1101,8 @@ final class MirrorController: NSObject, AVCaptureVideoDataOutputSampleBufferDele
     private let recordLabel = NSTextField(labelWithString: "")
     private let logLabel = NSTextField(labelWithString: "")
     private let previewView = PreviewView()
+    /// 当前接的设备叫什么（iPhone / iPad / iPod / 设备），界面文案和文件命名都跟着它走
+    private var deviceNoun = "设备"
 
     // 采集
     private var session: AVCaptureSession?
@@ -1388,6 +1401,10 @@ final class MirrorController: NSObject, AVCaptureVideoDataOutputSampleBufferDele
             let idx = z <= 0.75 ? 0 : (z < 1.6 ? 1 : 2)
             self.zoomPopup.selectItem(at: idx)
         }
+        previewView.onDoubleClick = { [weak self] in
+            self?.toggleFullscreenPreview()
+        }
+        applyDeviceNaming()
 
         rootView.addSubview(topBar)
         rootView.addSubview(previewView)
@@ -1428,7 +1445,7 @@ final class MirrorController: NSObject, AVCaptureVideoDataOutputSampleBufferDele
 
     private func updateInfoLabel() {
         var text = pixelSize.width >= 2 ? "\(Int(pixelSize.width)) × \(Int(pixelSize.height)) · \(String(format: "%.1f", measuredFPS)) fps"
-            : "等待 iPad 画面…"
+            : (deviceNoun == "设备" ? "等待画面…" : "等待 \(deviceNoun) 画面…")
         if let r = recorder, r.isWriting {
             let size = fileSize(of: r.url)
             let dur = recordDuration()
@@ -1485,6 +1502,27 @@ final class MirrorController: NSObject, AVCaptureVideoDataOutputSampleBufferDele
         AVLinearPCMIsNonInterleaved: false
     ]
 
+    /// 越小越可能是「真正能投屏的设备」：有线 iOS（muxed）> 外接 > 连续互通相机 > 桌上视角
+    static func screenRank(_ d: AVCaptureDevice) -> Int {
+        if d.hasMediaType(.muxed) { return 0 }
+        switch d.deviceType {
+        case .external, .externalUnknown: return 1
+        case .continuityCamera: return 2
+        case .deskViewCamera: return 3
+        default: return 4
+        }
+    }
+
+    /// 下拉框里给设备加个后缀，免得把「手机摄像头」当成投屏源
+    static func displayTitle(for d: AVCaptureDevice) -> String {
+        switch screenRank(d) {
+        case 0, 1: return "\(d.localizedName)（可投屏）"
+        case 2: return "\(d.localizedName)（手机摄像头，不是投屏）"
+        case 3: return "\(d.localizedName)（桌上视角，不是投屏）"
+        default: return d.localizedName
+        }
+    }
+
     static func externalVideoDevices() -> [AVCaptureDevice] {
         var types: [AVCaptureDevice.DeviceType] = []
         if #available(macOS 14.0, *) {
@@ -1503,7 +1541,10 @@ final class MirrorController: NSObject, AVCaptureVideoDataOutputSampleBufferDele
             }
         }
         if !found.isEmpty {
-            return found.sorted { $0.localizedName < $1.localizedName }
+            return found.sorted {
+                let ra = screenRank($0), rb = screenRank($1)
+                return ra == rb ? $0.localizedName < $1.localizedName : ra < rb
+            }
         }
         // 兜底：有些系统版本把 iPad 采集设备归到别的类型，排除 Mac 自带摄像头后再看
         var broad: [AVCaptureDevice.DeviceType] = [.builtInWideAngleCamera]
@@ -1571,17 +1612,18 @@ final class MirrorController: NSObject, AVCaptureVideoDataOutputSampleBufferDele
 
         devicePopup.removeAllItems()
         if found.isEmpty {
-            devicePopup.addItem(withTitle: "未检测到 iPad / 外接设备")
+            devicePopup.addItem(withTitle: "未检测到 iPhone / iPad / 外接设备")
             devicePopup.isEnabled = false
             mirrorButton.isEnabled = false
             stopMirroring()
-            log("没找到 iPad 画面源。请依次确认：① iPad 解锁并点「信任」；② 信任后必须拔掉线重新插一次（系统要等重插才发布采集设备）；③ 设置 → 隐私与安全性 → 摄像头 里勾上 ScreenLink。")
+            log("没找到画面源。请依次确认：① iPhone / iPad 解锁并点「信任」；② 信任后必须拔掉线重新插一次（系统要等重插才发布采集设备）；③ 设置 → 隐私与安全性 → 摄像头 里勾上 ScreenLink。")
         } else {
             devicePopup.isEnabled = true
             mirrorButton.isEnabled = true
-            for d in found { devicePopup.addItem(withTitle: d.localizedName) }
+            for d in found { devicePopup.addItem(withTitle: MirrorController.displayTitle(for: d)) }
             let pick = found.firstIndex { $0.localizedName == previousName } ?? 0
             devicePopup.selectItem(at: pick)
+            setDeviceNoun(found[pick].localizedName)
             log("检测到画面源：" + found.map { $0.localizedName }.joined(separator: "、") + " —— 选中后点「开始镜像」。")
         }
     }
@@ -1621,6 +1663,38 @@ final class MirrorController: NSObject, AVCaptureVideoDataOutputSampleBufferDele
 
     // MARK: 采集会话
 
+    /// 按设备名判断这是 iPhone 还是 iPad（有线采集通两类设备都吃，文案不该一律写 iPad）
+    private static func noun(for name: String?) -> String {
+        guard let name, !name.isEmpty else { return "设备" }
+        let lower = name.lowercased()
+        if lower.contains("iphone") { return "iPhone" }
+        if lower.contains("ipad") { return "iPad" }
+        if lower.contains("ipod") { return "iPod" }
+        return "设备"
+    }
+
+    private func setDeviceNoun(_ name: String?) {
+        let next = MirrorController.noun(for: name)
+        if next != deviceNoun {
+            deviceNoun = next
+            applyDeviceNaming()
+        }
+    }
+
+    /// 界面文案 + 窗口标题随设备类型变（连 iPhone 就不再到处写 iPad）
+    private func applyDeviceNaming() {
+        let n = deviceNoun
+        audioCheck.title = (n == "设备") ? "同时录设备声音" : "同时录 \(n) 声音"
+        monitorCheck.title = (n == "设备") ? "在 Mac 上播放设备声音" : "在 Mac 上播放 \(n) 声音"
+        secondButton.title = "第二台设备"
+        if let win = rootView.window {
+            win.title = (n == "设备")
+                ? "ScreenLink \(UpdateChecker.currentVersion) — 有线投屏 / 无损级录屏"
+                : "ScreenLink \(UpdateChecker.currentVersion) — \(n) 投屏 / 无损级录屏"
+        }
+        updateInfoLabel()
+    }
+
     private static func bestFormat(for device: AVCaptureDevice) -> AVCaptureDevice.Format? {
         var best: AVCaptureDevice.Format?
         var bestScore = 0.0
@@ -1637,6 +1711,7 @@ final class MirrorController: NSObject, AVCaptureVideoDataOutputSampleBufferDele
     }
 
     private func startMirroring(with device: AVCaptureDevice) {
+        setDeviceNoun(device.localizedName)
         let newSession = AVCaptureSession()
         newSession.beginConfiguration()
 
@@ -1745,7 +1820,7 @@ final class MirrorController: NSObject, AVCaptureVideoDataOutputSampleBufferDele
             receivedFrame = false
             DispatchQueue.main.asyncAfter(deadline: .now() + 4.0) { [weak self] in
                 guard let self, self.session?.isRunning == true, !self.receivedFrame else { return }
-                self.log("会话已建立但还没收到画面：请解锁 iPad、保持屏幕常亮，并确认 iPad 上已点「信任」。")
+                self.log("会话已建立但还没收到画面：请解锁 \(self.deviceNoun)、保持屏幕常亮，并确认 \(self.deviceNoun) 上已点「信任」。")
             }
             let d = CMVideoFormatDescriptionGetDimensions(device.activeFormat.formatDescription)
             let dur = device.activeVideoMaxFrameDuration
@@ -1828,7 +1903,7 @@ final class MirrorController: NSObject, AVCaptureVideoDataOutputSampleBufferDele
                 if let e = self.audioMonitor.lastError {
                     self.log("声音播放启用失败：\(e)")
                 } else {
-                    self.log("声音从 Mac 播放中（iPad 自身被系统静音，这是 USB 音频路由的正常行为）")
+                    self.log("声音从 Mac 播放中（\(deviceNoun) 自身被系统静音，这是 USB 音频路由的正常行为）")
                 }
             }
         }
@@ -1965,7 +2040,7 @@ final class MirrorController: NSObject, AVCaptureVideoDataOutputSampleBufferDele
 
     private func startRecording() {
         guard pixelSize.width >= 2, latestBuffer != nil else {
-            log("还没有画面信号，先让 iPad 显示内容再点录制。")
+            log("还没有画面信号，先让 \(deviceNoun) 显示内容再点录制。")
             NSSound.beep()
             return
         }
@@ -1976,7 +2051,7 @@ final class MirrorController: NSObject, AVCaptureVideoDataOutputSampleBufferDele
         }
         let micOn = micCheck.state == .on && micOutput != nil
         if micCheck.state == .on && micOutput == nil {
-            log("这次会话没接上麦克风（需要在「开始镜像」之前勾选），本次只录 iPad 原声。")
+            log("这次会话没接上麦克风（需要在「开始镜像」之前勾选），本次只录 \(deviceNoun) 原声。")
         }
         let fps = max(24, measuredFPS > 1 ? measuredFPS : 30)
         let size = pixelSize
@@ -1986,7 +2061,7 @@ final class MirrorController: NSObject, AVCaptureVideoDataOutputSampleBufferDele
         let dir = recordingsDirectory()
         var lastError = ""
         for codec in codecs {
-            let url = dir.appendingPathComponent("iPad 录屏 \(timestampName())\(codec.fileExtension)")
+            let url = dir.appendingPathComponent("\(deviceNoun) 录屏 \(timestampName())\(codec.fileExtension)")
             let r = Recorder()
             do {
                 try r.start(url: url, size: size, codec: codec, fps: fps,
@@ -2214,7 +2289,7 @@ final class MirrorController: NSObject, AVCaptureVideoDataOutputSampleBufferDele
         }
         pipPanel = panel
         panel.show()
-        log("在「拖动 iPad 小窗」面板里拖动蓝色小窗即可定位，松手立即生效。")
+        log("在「拖动 \(deviceNoun) 小窗」面板里拖动蓝色小窗即可定位，松手立即生效。")
     }
 
     /// 当前小窗归一化位置（没设过就按选中的角落算）
@@ -2255,7 +2330,32 @@ final class MirrorController: NSObject, AVCaptureVideoDataOutputSampleBufferDele
         for screen in screens { castScreenPopup.addItem(withTitle: screen.localizedName) }
         let wanted = min(max(0, castScreenPopup.indexOfSelectedItem), max(0, screens.count - 1))
         guard screens.indices.contains(wanted) else { log("没有可用屏幕"); return }
-        let screen = screens[wanted]
+        startCast(on: screens[wanted])
+    }
+
+    /// 双击预览（或 ⌘⇧F）：就地全屏看画面，录制完全不受影响，再双击 / Esc 退出
+    func toggleFullscreenPreview() {
+        if castWindow != nil {
+            closeCast()
+            return
+        }
+        guard latestBuffer != nil else {
+            log("还没有画面，先点「开始镜像」，再双击画面全屏。")
+            NSSound.beep()
+            return
+        }
+        let screen = rootView.window?.screen ?? NSScreen.main ?? NSScreen.screens.first
+        guard let screen else { log("没有可用屏幕"); return }
+        // 让下拉框跟当前所在屏幕对齐，免得之后点「投屏到屏幕」跑到别的屏
+        if let idx = NSScreen.screens.firstIndex(of: screen) {
+            castScreenPopup.selectItem(at: idx)
+        }
+        startCast(on: screen)
+        log("已全屏显示画面（双击画面或按 Esc 退出，录制不会停）")
+    }
+
+    private func startCast(on screen: NSScreen) {
+        if castWindow != nil { closeCast(); return }
 
         let win = CastWindow(contentRect: screen.frame, styleMask: [.borderless], backing: .buffered, defer: false, screen: screen)
         win.backgroundColor = .black
@@ -2270,6 +2370,7 @@ final class MirrorController: NSObject, AVCaptureVideoDataOutputSampleBufferDele
             v.show(pixelBuffer: latest, displayBuffer: PreviewView.makeDisplayBuffer(latest),
                    enhanced: enhanceCheck.state == .on)
         }
+        v.onDoubleClick = { [weak self] in self?.closeCast() }
         win.contentView = v
         win.setFrame(screen.frame, display: true)
         win.orderFrontRegardless()
@@ -2441,7 +2542,7 @@ final class MirrorController: NSObject, AVCaptureVideoDataOutputSampleBufferDele
                     self.pipButton.title = "■ 停止画中画"
                     self.startRecordTimer()
                     let name = screens.indices.contains(idx) ? screens[idx].localizedName : "屏幕"
-                    self.log("画中画录制中：「\(name)」整屏 + iPad 小窗（\(Int(rec.pipWidthFraction * 100))%）→ \(url.lastPathComponent)")
+                    self.log("画中画录制中：「\(name)」整屏 + \(self.deviceNoun) 小窗（\(Int(rec.pipWidthFraction * 100))%）→ \(url.lastPathComponent)")
                 }
             } catch {
                 await MainActor.run { self.log("画中画录制启动失败：\(error.localizedDescription)") }
@@ -2484,7 +2585,7 @@ final class MirrorController: NSObject, AVCaptureVideoDataOutputSampleBufferDele
         }
         let others = devices.filter { $0.uniqueID != currentDevice?.uniqueID }
         guard let target = others.first else {
-            log("只看到一台设备。第二台窗口需要再接一台 iPad / iPhone（插上后点「刷新设备」）。")
+            log("只看到一台设备。第二台窗口需要再接一台 iPhone / iPad（插上后点「刷新设备」）。")
             NSSound.beep()
             return
         }
@@ -2492,7 +2593,7 @@ final class MirrorController: NSObject, AVCaptureVideoDataOutputSampleBufferDele
         w.onLog = { [weak self] msg in self?.log(msg) }
         w.window.makeKeyAndOrderFront(nil)
         secondWindow = w
-        log("已为「\(target.localizedName)」开第二个窗口，它自己录自己的文件（iPad2 前缀）。")
+        log("已为「\(target.localizedName)」开第二个窗口（\(MirrorController.noun(for: target.localizedName))），它自己录自己的文件（\(MirrorController.noun(for: target.localizedName))2 前缀）。")
     }
 
     // MARK: 检查更新
@@ -2534,6 +2635,8 @@ final class MirrorController: NSObject, AVCaptureVideoDataOutputSampleBufferDele
     func snapshotFromMenu() { snapshotTapped(nil) }
 
     func togglePauseFromMenu() { togglePause() }
+
+    func toggleFullscreenFromMenu() { toggleFullscreenPreview() }
 
     func openLibraryFromMenu() { libraryTapped(nil) }
 
@@ -2602,7 +2705,7 @@ final class MirrorController: NSObject, AVCaptureVideoDataOutputSampleBufferDele
             log("截图编码失败")
             return
         }
-        let url = recordingsDirectory().appendingPathComponent("iPad 截图 \(timestampName()).png")
+        let url = recordingsDirectory().appendingPathComponent("\(deviceNoun) 截图 \(timestampName()).png")
         do {
             try data.write(to: url)
             log("已截图：\(url.lastPathComponent)（\(cg.width)×\(cg.height) PNG）")
@@ -2652,7 +2755,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             backing: .buffered,
             defer: false
         )
-        window.title = "ScreenLink \(UpdateChecker.currentVersion) — iPad 投屏 / 无损级录屏"
+        window.title = "ScreenLink \(UpdateChecker.currentVersion) — 有线投屏 / 无损级录屏"
         window.contentView = controller.rootView
         window.minSize = NSSize(width: 780, height: 470)
         window.center()
@@ -2689,6 +2792,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         menu.addItem(withTitle: "暂停 / 继续录制　⌘⇧P", action: #selector(menuTogglePause(_:)), keyEquivalent: "")
         menu.addItem(withTitle: "开始 / 停止镜像　⌘⇧M", action: #selector(menuToggleMirror(_:)), keyEquivalent: "")
         menu.addItem(withTitle: "截图　⌘⇧S", action: #selector(menuSnapshot(_:)), keyEquivalent: "")
+        menu.addItem(withTitle: "全屏画面 / 退出全屏　⌘⇧F", action: #selector(menuToggleFullscreen(_:)), keyEquivalent: "")
         menu.addItem(.separator())
         menu.addItem(withTitle: "录制列表…", action: #selector(menuLibrary(_:)), keyEquivalent: "")
         menu.addItem(withTitle: "更改录制目录…", action: #selector(menuPickDirectory(_:)), keyEquivalent: "")
@@ -2729,6 +2833,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         HotKeyCenter.shared.register(keyCode: UInt32(kVK_ANSI_P), modifiers: UInt32(cmdKey | shiftKey)) { [weak self] in
             self?.controller?.togglePauseFromMenu()
         }
+        HotKeyCenter.shared.register(keyCode: UInt32(kVK_ANSI_F), modifiers: UInt32(cmdKey | shiftKey)) { [weak self] in
+            self?.controller?.toggleFullscreenFromMenu()
+        }
     }
 
     @objc private func showWindow(_ sender: Any?) {
@@ -2740,6 +2847,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     @objc private func menuTogglePause(_ sender: Any?) { controller?.togglePauseFromMenu() }
     @objc private func menuToggleMirror(_ sender: Any?) { controller?.toggleMirrorFromMenu() }
     @objc private func menuSnapshot(_ sender: Any?) { controller?.snapshotFromMenu() }
+    @objc private func menuToggleFullscreen(_ sender: Any?) { controller?.toggleFullscreenFromMenu() }
     @objc private func menuLibrary(_ sender: Any?) { controller?.openLibraryFromMenu() }
     @objc private func menuPickDirectory(_ sender: Any?) { controller?.pickDirectoryFromMenu() }
     @objc private func menuOpenFolder(_ sender: Any?) { NSWorkspace.shared.open(recordingsDirectory()) }
