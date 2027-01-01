@@ -1114,6 +1114,10 @@ final class MirrorController: NSObject, AVCaptureVideoDataOutputSampleBufferDele
     private let audioMonitor = AudioMonitor()
     private var audioMonitorWarned = false
     private var devices: [AVCaptureDevice] = []
+    // 无线：本机「隔空播放接收器」窗口（iPad 投屏到这台 Mac 时系统开的那个窗口）
+    private var airPlayWindows: [SCWindow] = []
+    private var airPlayCapture: Any?          // AirPlayWindowCapture（macOS 14+）
+    private static let airPlayTagBase = 900   // 下拉框里 AirPlay 项从 900 起编号，和物理设备区分
     private(set) var latestBuffer: CVPixelBuffer?
     private var pixelSize = CGSize.zero
     private var lastFrameSize = CGSize.zero
@@ -1627,17 +1631,83 @@ final class MirrorController: NSObject, AVCaptureVideoDataOutputSampleBufferDele
             setDeviceNoun(found[pick].localizedName)
             log("检测到画面源：" + found.map { $0.localizedName }.joined(separator: "、") + " —— 选中后点「开始镜像」。")
         }
+        refreshAirPlayWindows()
+    }
+
+    // MARK: AirPlay 接收窗口（无线）
+
+    /// 异步扫一遍本机有没有「隔空播放接收器」窗口，扫到就挂到下拉框末尾
+    private func refreshAirPlayWindows() {
+        guard #available(macOS 14.0, *) else { return }
+        AirPlayWindowCapture.candidates { [weak self] windows, error in
+            DispatchQueue.main.async {
+                guard let self else { return }
+                if let error {
+                    self.log("没扫到 AirPlay 接收窗口：\(error)")
+                    return
+                }
+                self.applyAirPlayWindows(windows)
+            }
+        }
+    }
+
+    @available(macOS 14.0, *)
+    private func applyAirPlayWindows(_ windows: [SCWindow]) {
+        airPlayWindows = windows
+        // 先清掉上一轮加的 AirPlay 项（tag ≥ 900）
+        var i = devicePopup.numberOfItems - 1
+        while i >= 0 {
+            if let item = devicePopup.item(at: i), item.tag >= MirrorController.airPlayTagBase {
+                devicePopup.removeItem(at: i)
+            }
+            i -= 1
+        }
+        let selectedTag = devicePopup.item(at: devicePopup.indexOfSelectedItem)?.tag ?? 0
+        let keepDeviceSelection = devicePopup.indexOfSelectedItem
+
+        if windows.isEmpty {
+            devicePopup.addItem(withTitle: "无线：未发现 AirPlay 接收窗口（iPad 投过来后点「刷新设备」）")
+            devicePopup.lastItem?.tag = MirrorController.airPlayTagBase
+            devicePopup.lastItem?.isEnabled = false
+        } else {
+            for (n, w) in windows.enumerated() {
+                let title = "无线：本机 AirPlay 接收窗口 · \(Int(w.frame.width))×\(Int(w.frame.height))"
+                devicePopup.addItem(withTitle: title)
+                devicePopup.lastItem?.tag = MirrorController.airPlayTagBase + 1 + n
+            }
+        }
+
+        // 设备项还在的话保持原来的选择，别被刷新打断
+        if !devices.isEmpty, selectedTag < MirrorController.airPlayTagBase,
+           keepDeviceSelection >= 0, keepDeviceSelection < devices.count {
+            devicePopup.selectItem(at: keepDeviceSelection)
+        } else if !windows.isEmpty {
+            devicePopup.selectItem(at: devices.count + windows.count - 1)
+        }
+
+        devicePopup.isEnabled = !devices.isEmpty || !windows.isEmpty
+        mirrorButton.isEnabled = !devices.isEmpty || !windows.isEmpty
+        if let w = windows.first {
+            diag("AirPlay 窗口 \(windows.count) 个，最大 \(Int(w.frame.width))×\(Int(w.frame.height)) owner=\(w.owningApplication?.bundleIdentifier ?? "?")")
+        } else {
+            diag("AirPlay 窗口 0 个")
+        }
     }
 
     @objc private func deviceChanged(_ sender: Any?) {
-        // 正在镜像时切换设备，自动重连
-        if session != nil {
+        // 正在镜像时切换源，自动重连
+        if session != nil || airPlayCapture != nil {
             stopMirroring()
             startSelected()
         }
     }
 
     private func startSelected() {
+        let tag = devicePopup.item(at: devicePopup.indexOfSelectedItem)?.tag ?? 0
+        if tag >= MirrorController.airPlayTagBase {
+            startSelectedAirPlay(tag: tag)
+            return
+        }
         guard devices.indices.contains(devicePopup.indexOfSelectedItem) else { return }
         let device = devices[devicePopup.indexOfSelectedItem]
         ensureCameraAccess { granted in
@@ -1646,6 +1716,66 @@ final class MirrorController: NSObject, AVCaptureVideoDataOutputSampleBufferDele
                 return
             }
             self.startMirroring(with: device)
+        }
+    }
+
+    // MARK: AirPlay 窗口镜像
+
+    private func startSelectedAirPlay(tag: Int) {
+        guard #available(macOS 14.0, *) else {
+            log("抓本机 AirPlay 窗口需要 macOS 14 以上。")
+            NSSound.beep()
+            return
+        }
+        let idx = tag - MirrorController.airPlayTagBase - 1
+        guard airPlayWindows.indices.contains(idx) else {
+            log("AirPlay 窗口已经没了，点「刷新设备」重新找一次。")
+            NSSound.beep()
+            return
+        }
+        startAirPlay(with: airPlayWindows[idx])
+    }
+
+    @available(macOS 14.0, *)
+    private func startAirPlay(with window: SCWindow) {
+        stopMirroring()
+        deviceNoun = "AirPlay"
+        currentDevice = nil      // 无线源没有 AVCaptureDevice，别让「原生格式」那条提示误报
+        let cap = AirPlayWindowCapture()
+        cap.onLog = { [weak self] m in DispatchQueue.main.async { self?.log(m) } }
+        cap.onSample = { [weak self] sb in
+            guard let self else { return }
+            self.videoQueue.async { self.handleVideo(sb) }
+        }
+        cap.onAudio = { [weak self] sb in
+            guard let self else { return }
+            self.recorder?.appendAudio(sb, track: 0)
+            self.updateAudioLevel(sb)
+        }
+        airPlayCapture = cap
+        mirrorButton.title = "停止镜像"
+        receivedFrame = false
+        let fps = 60
+        let withAudio = audioCheck.state == .on
+
+        cap.start(window: window, fps: fps, captureAudio: withAudio) { [weak self] result in
+            DispatchQueue.main.async {
+                guard let self else { return }
+                switch result {
+                case .success(let size):
+                    self.log("已接入本机 AirPlay 接收窗口：\(Int(size.width))×\(Int(size.height)) @ \(fps)fps。画面来自 iPad 的无线镜像流（发送端本身有压缩），但这里抓的是系统解码后的完整画面，录制不再二次损失。")
+                    self.updateInfoLabel()
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 4.0) { [weak self] in
+                        guard let self, self.airPlayCapture != nil, !self.receivedFrame else { return }
+                        self.log("窗口接上了但还没出帧：确认 iPad 正在镜像、画面不是静止黑屏；必要时点「刷新设备」重新选一次。")
+                    }
+                case .failure(let err):
+                    self.log("接 AirPlay 窗口失败：\(err.localizedDescription)")
+                    self.airPlayCapture = nil
+                    self.mirrorButton.title = "开始镜像"
+                    NSSound.beep()
+                }
+            }
         }
     }
 
@@ -1837,6 +1967,10 @@ final class MirrorController: NSObject, AVCaptureVideoDataOutputSampleBufferDele
         if isRecording { stopRecording() }
         if pipRecorder != nil { stopPiP() }
         if castWindow != nil { closeCast() }
+        if #available(macOS 14.0, *), let cap = airPlayCapture as? AirPlayWindowCapture {
+            cap.stop()
+        }
+        airPlayCapture = nil
         guard let s = session else { return }
         if s.isRunning { s.stopRunning() }
         audioMonitor.stop()
@@ -1854,7 +1988,7 @@ final class MirrorController: NSObject, AVCaptureVideoDataOutputSampleBufferDele
     }
 
     @objc private func toggleMirror(_ sender: Any?) {
-        if session?.isRunning == true {
+        if session?.isRunning == true || airPlayCapture != nil {
             stopMirroring()
             log("已停止镜像")
         } else {
@@ -2953,6 +3087,210 @@ if CommandLine.arguments.contains("--selftest") {
         } else {
             print("\(codec.title)：失败 → \(resultErr ?? "未知")")
         }
+    }
+    exit(0)
+}
+
+if CommandLine.arguments.contains("--airplayprobe") {
+    // 探测：把所有够大的在屏窗口逐个试抓 2 秒，看镜像画面到底落在哪个窗口里
+    print("=== AirPlay 窗口探测（逐个试抓 2 秒）===")
+    if #available(macOS 14.0, *) {
+        var wins: [SCWindow] = []
+        var errText: String?
+        var scanned = false
+        AirPlayWindowCapture.bigWindows { w, e in
+            wins = w
+            errText = e
+            scanned = true
+        }
+        let dl0 = Date().addingTimeInterval(20)
+        while !scanned && Date() < dl0 {
+            RunLoop.current.run(mode: .default, before: Date().addingTimeInterval(0.05))
+        }
+        if let errText { print("扫描失败：\(errText)"); exit(1) }
+        print("候选窗口 \(wins.count) 个")
+        for (i, w) in wins.enumerated() {
+            var frames = 0
+            var notes: [String] = []
+            var began = false
+            var failed = false
+            var grabbed = false
+            let cap = AirPlayWindowCapture()
+            cap.onSample = { sb in
+                frames += 1
+                guard !grabbed, let pb = CMSampleBufferGetImageBuffer(sb) else { return }
+                grabbed = true
+                let ci = CIImage(cvPixelBuffer: pb)
+                if let cg = CIContext().createCGImage(ci, from: ci.extent) {
+                    let rep = NSBitmapImageRep(cgImage: cg)
+                    if let d = rep.representation(using: .png, properties: [:]) {
+                        try? d.write(to: URL(fileURLWithPath: "/tmp/airplayprobe_\(i).png"))
+                    }
+                }
+            }
+            cap.onLog = { notes.append($0) }
+            cap.start(window: w, fps: 30, captureAudio: false) { r in
+                if case .failure(let e) = r {
+                    failed = true
+                    notes.append("启动失败：\(e.localizedDescription)")
+                }
+                began = true
+            }
+            let dl1 = Date().addingTimeInterval(12)
+            while !began && Date() < dl1 {
+                RunLoop.current.run(mode: .default, before: Date().addingTimeInterval(0.05))
+            }
+            if !failed {
+                let dl2 = Date().addingTimeInterval(2.2)
+                while Date() < dl2 {
+                    RunLoop.current.run(mode: .default, before: Date().addingTimeInterval(0.05))
+                }
+            }
+            cap.stop()
+            print(String(format: "[%d] %.0f×%.0f layer %d · %@ · 标题「%@」→ 收到 %d 帧 %@",
+                         i, w.frame.width, w.frame.height, w.windowLayer,
+                         w.owningApplication?.bundleIdentifier ?? "-",
+                         w.title ?? "-", frames,
+                         notes.isEmpty ? "" : "（" + notes.joined(separator: " / ") + "）"))
+        }
+    } else {
+        print("需要 macOS 14 以上")
+    }
+    exit(0)
+}
+
+if CommandLine.arguments.contains("--airplaylist") {
+    // 诊断：列出所有窗口和应用，确认「隔空播放接收器」把画面放在哪个窗口里
+    print("=== ScreenLink AirPlay 窗口诊断 ===")
+    if #available(macOS 14.0, *) {
+        var done = false
+        var lines: [String] = []
+        var errText: String?
+        AirPlayWindowCapture.describeAllWindows { l, e in
+            lines = l
+            errText = e
+            done = true
+        }
+        let deadline = Date().addingTimeInterval(25)
+        while !done && Date() < deadline {
+            RunLoop.current.run(mode: .default, before: Date().addingTimeInterval(0.05))
+        }
+        if let errText {
+            print("出错：\(errText)")
+        } else {
+            lines.forEach { print($0) }
+        }
+    } else {
+        print("需要 macOS 14 以上")
+    }
+    exit(0)
+}
+
+if CommandLine.arguments.contains("--airplaytest") {
+    // 验证：找本机 AirPlay 接收窗口 → 抓 5 秒 → 报帧数 / 分辨率，并落一个短视频确认编码链路
+    print("=== ScreenLink AirPlay 窗口采集自测 ===")
+    if #available(macOS 14.0, *) {
+        var windows: [SCWindow] = []
+        var errText: String?
+        var scanDone = false
+        AirPlayWindowCapture.candidates { w, e in
+            windows = w
+            errText = e
+            scanDone = true
+        }
+        let dl1 = Date().addingTimeInterval(20)
+        while !scanDone && Date() < dl1 {
+            RunLoop.current.run(mode: .default, before: Date().addingTimeInterval(0.05))
+        }
+        if let errText { print("扫描窗口失败：\(errText)"); exit(1) }
+        guard let win = windows.first else {
+            print("没找到 AirPlay 接收窗口：先在 iPad 控制中心点「屏幕镜像」投向这台 Mac，再跑一次。")
+            exit(2)
+        }
+        print(String(format: "找到窗口：%.0f×%.0f 点 · owner %@ · 标题 %@",
+                     win.frame.width, win.frame.height,
+                     win.owningApplication?.bundleIdentifier ?? "?",
+                     win.title ?? "-"))
+
+        let outURL = recordingsDirectory().appendingPathComponent("_airplaytest.mov")
+        try? FileManager.default.removeItem(at: outURL)
+        let cap = AirPlayWindowCapture()
+        var frames = 0
+        var firstSize = CGSize.zero
+        var recorder: Recorder?
+        var started = false
+        var startBegun = false
+        var startErr: Error?
+        var dumpedFirst = false
+        cap.onSample = { sb in
+            frames += 1
+            if !dumpedFirst, let pb = CMSampleBufferGetImageBuffer(sb) {
+                dumpedFirst = true
+                let ci = CIImage(cvPixelBuffer: pb)
+                if let cg = CIContext().createCGImage(ci, from: ci.extent),
+                   let d = NSBitmapImageRep(cgImage: cg).representation(using: .png, properties: [:]) {
+                    try? d.write(to: URL(fileURLWithPath: "/tmp/airplaytest_first.png"))
+                }
+            }
+            if let pb = CMSampleBufferGetImageBuffer(sb), firstSize == .zero {
+                firstSize = CGSize(width: CVPixelBufferGetWidth(pb), height: CVPixelBufferGetHeight(pb))
+            }
+            recorder?.appendVideo(sb)
+        }
+        cap.onLog = { print("  · \($0)") }
+        cap.start(window: win, fps: 60, captureAudio: false) { result in
+            switch result {
+            case .success(let size):
+                firstSize = size
+                let r = Recorder()
+                // 奇数尺寸会让编码器失败，取偶数宽高
+                let even = CGSize(width: CGFloat(Int(size.width) - Int(size.width) % 2),
+                                  height: CGFloat(Int(size.height) - Int(size.height) % 2))
+                do {
+                    try r.start(url: outURL, size: even, codec: .hevcHigh, fps: 60, withAudio: false)
+                    recorder = r
+                    started = true
+                } catch {
+                    startErr = error
+                }
+            case .failure(let e):
+                startErr = e
+            }
+            startBegun = true
+        }
+        let dl2 = Date().addingTimeInterval(25)
+        while !startBegun && Date() < dl2 {
+            RunLoop.current.run(mode: .default, before: Date().addingTimeInterval(0.05))
+        }
+        if let startErr { print("启动失败：\(startErr.localizedDescription)"); exit(3) }
+        if !started { print("启动超时（窗口可能没有画面输出）"); exit(4) }
+
+        let recDeadline = Date().addingTimeInterval(5)
+        while Date() < recDeadline {
+            RunLoop.current.run(mode: .default, before: Date().addingTimeInterval(0.05))
+        }
+        cap.stop()
+        var finalURL: URL?
+        var finished = false
+        recorder?.finish { urls, _ in
+            finalURL = urls.first
+            finished = true
+        }
+        let dl3 = Date().addingTimeInterval(30)
+        while !finished && Date() < dl3 {
+            RunLoop.current.run(mode: .default, before: Date().addingTimeInterval(0.05))
+        }
+        print(String(format: "5 秒内收到 %d 帧，画面 %d×%d", frames, Int(firstSize.width), Int(firstSize.height)))
+        if let u = finalURL {
+            let asset = AVURLAsset(url: u)
+            let secs = CMTimeGetSeconds(asset.duration)
+            print(String(format: "成片：%@ · 时长 %.2f 秒 · %@", u.lastPathComponent, secs, humanBytes(fileSize(of: u))))
+            print("（自测文件已保留，可直接播放检查：\(u.path)）")
+        } else {
+            print("录制没有产出文件")
+        }
+    } else {
+        print("需要 macOS 14 以上")
     }
     exit(0)
 }
