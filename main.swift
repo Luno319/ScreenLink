@@ -1094,6 +1094,7 @@ final class MirrorController: NSObject, AVCaptureVideoDataOutputSampleBufferDele
     private var pauseBeganAt: Date?
     private var pausedTotal: TimeInterval = 0
     private var pipStartDate: Date?
+    private var savedPresentationOptions: NSApplication.PresentationOptions?
     private var secondWindow: SecondMirrorWindow?
     private var autoConvertQueue: [URL] = []
     private var shuttingDown = false
@@ -2354,6 +2355,18 @@ final class MirrorController: NSObject, AVCaptureVideoDataOutputSampleBufferDele
         log("已全屏显示画面（双击画面或按 Esc 退出，录制不会停）")
     }
 
+    /// 真全屏：把菜单栏和程序坞收起来（退出时恢复原状），窗口铺满整块屏
+    private func enterImmersive() {
+        if savedPresentationOptions == nil { savedPresentationOptions = NSApp.presentationOptions }
+        NSApp.presentationOptions = [.hideMenuBar, .hideDock]
+    }
+
+    private func leaveImmersive() {
+        guard let saved = savedPresentationOptions else { return }
+        NSApp.presentationOptions = saved
+        savedPresentationOptions = nil
+    }
+
     private func startCast(on screen: NSScreen) {
         if castWindow != nil { closeCast(); return }
 
@@ -2361,7 +2374,7 @@ final class MirrorController: NSObject, AVCaptureVideoDataOutputSampleBufferDele
         win.backgroundColor = .black
         win.isOpaque = true
         win.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
-        win.level = .normal
+        win.level = .floating
         let v = PreviewView(frame: screen.frame)
         v.zoom = 0
         v.rotates = rotateButton.state == .on
@@ -2373,8 +2386,10 @@ final class MirrorController: NSObject, AVCaptureVideoDataOutputSampleBufferDele
         v.onDoubleClick = { [weak self] in self?.closeCast() }
         win.contentView = v
         win.setFrame(screen.frame, display: true)
+        enterImmersive()
         win.orderFrontRegardless()
         win.makeKey()
+        NSApp.activate(ignoringOtherApps: true)
 
         castWindow = win
         castView = v
@@ -2386,10 +2401,16 @@ final class MirrorController: NSObject, AVCaptureVideoDataOutputSampleBufferDele
                 return nil
             }
         }
-        log("已投屏到「\(screen.localizedName)」全屏显示，按 Esc 退出")
+        log("已投屏到「\(screen.localizedName)」全屏显示（菜单栏与程序坞已收起），按 Esc 或双击画面退出")
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
+            guard let scr = NSScreen.main else { return }
+            let inset = Int(scr.frame.height - scr.visibleFrame.height)
+            diag("全屏状态：屏幕 \(Int(scr.frame.width))×\(Int(scr.frame.height))，可见区上边距 \(inset)px（0 表示菜单栏已隐藏）")
+        }
     }
 
     private func closeCast() {
+        leaveImmersive()
         castWindow?.orderOut(nil)
         castWindow = nil
         castView = nil
@@ -2720,6 +2741,7 @@ final class MirrorController: NSObject, AVCaptureVideoDataOutputSampleBufferDele
 
     func shutdown() {
         shuttingDown = true
+        leaveImmersive()
         if pipRecorder != nil { stopPiP() }
         if screenRecorder != nil { stopScreenRecording() }
         if receiver != nil { stopWireless() }
