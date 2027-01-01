@@ -85,12 +85,33 @@ func humanTime(_ seconds: Double) -> String {
     return String(format: "%02d:%02d", s / 60, s % 60)
 }
 
-func recordingsDirectory() -> URL {
+/// 默认目录：~/Movies/ScreenLink
+func defaultRecordingsDirectory() -> URL {
     let movies = FileManager.default.urls(for: .moviesDirectory, in: .userDomainMask).first
         ?? FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Movies")
-    let dir = movies.appendingPathComponent("ScreenLink", isDirectory: true)
+    return movies.appendingPathComponent("ScreenLink", isDirectory: true)
+}
+
+/// 当前录制目录（用户可以在界面上改到外置硬盘）
+func recordingsDirectory() -> URL {
+    var dir = defaultRecordingsDirectory()
+    if let path = UserDefaults.standard.string(forKey: "recordingsDirectoryPath"), !path.isEmpty {
+        let custom = URL(fileURLWithPath: path, isDirectory: true)
+        var isDir: ObjCBool = false
+        if FileManager.default.fileExists(atPath: custom.path, isDirectory: &isDir), isDir.boolValue {
+            dir = custom
+        }
+    }
     try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
     return dir
+}
+
+func setRecordingsDirectory(_ url: URL) {
+    if url.standardizedFileURL == defaultRecordingsDirectory().standardizedFileURL {
+        UserDefaults.standard.removeObject(forKey: "recordingsDirectoryPath")
+    } else {
+        UserDefaults.standard.set(url.path, forKey: "recordingsDirectoryPath")
+    }
 }
 
 func timestampName() -> String {
@@ -162,6 +183,8 @@ final class Recorder {
         var audios: [AVAssetWriterInput] = []
         let url: URL
         var started = false
+        /// 本段第一帧的原始时间戳（暂停会把时间轴压掉，重定时要以它为基准）
+        var startPTS: CMTime = .invalid
         init(writer: AVAssetWriter, video: AVAssetWriterInput, url: URL) {
             self.writer = writer
             self.video = video
@@ -183,6 +206,10 @@ final class Recorder {
     private var current: Segment?
     private var allSegments: [Segment] = []
     private var segmentStart = Date()
+    /// 暂停状态：暂停期间的帧直接丢，恢复后把时间轴压掉（成片里没有停顿的黑屏/静音段）
+    private(set) var isPaused = false
+    private var pausedAccum: CMTime = .zero
+    private var pauseStartedAt: CMTime?
     /// 单段上限：10 分钟或 2GB，到任一个就先收尾换段（换段时最多少几帧）
     var segmentMaxSeconds: Double = 600
     var segmentMaxBytes: Int64 = 2 * 1024 * 1024 * 1024
@@ -298,6 +325,9 @@ final class Recorder {
         self.droppedFrames = 0
         self.appendError = nil
         self.allSegments = []
+        self.isPaused = false
+        self.pausedAccum = .zero
+        self.pauseStartedAt = nil
         let seg = try makeSegment(index: 0)
         self.current = seg
         self.allSegments.append(seg)
@@ -312,6 +342,9 @@ final class Recorder {
             if old.writer.status == .completed { self?.onSegmentSaved?(old.url) }
         }
         segmentIndex += 1
+        // 新段从一开始算时间轴，之前累计的暂停时长不再参与（新段首帧自带新的基准）
+        pausedAccum = .zero
+        pauseStartedAt = isPaused ? CMClockGetTime(CMClockGetHostTimeClock()) : nil
         do {
             let next = try makeSegment(index: segmentIndex)
             allSegments.append(next)
@@ -325,6 +358,7 @@ final class Recorder {
 
     func appendVideo(_ sampleBuffer: CMSampleBuffer) {
         lock.lock(); defer { lock.unlock() }
+        guard !isPaused else { return }
         guard let seg = current, seg.writer.status == .writing else { return }
         let elapsed = Date().timeIntervalSince(segmentStart)
         let bytes = fileSize(of: seg.url)
@@ -339,26 +373,97 @@ final class Recorder {
 
     private func appendVideo(into seg: Segment, _ sampleBuffer: CMSampleBuffer) {
         if !seg.started {
-            seg.writer.startSession(atSourceTime: CMSampleBufferGetPresentationTimeStamp(sampleBuffer))
+            seg.startPTS = CMSampleBufferGetPresentationTimeStamp(sampleBuffer)
+            // 时间轴从 0 开始（后面按"原始 PTS − 首帧 PTS − 累计暂停"重定时）
+            seg.writer.startSession(atSourceTime: .zero)
             seg.started = true
         }
         guard seg.video.isReadyForMoreMediaData else {
             droppedFrames += 1
             return
         }
-        if !seg.video.append(sampleBuffer) {
+        let sb = retimed(sampleBuffer, seg: seg)
+        if !seg.video.append(sb) {
             droppedFrames += 1
             if let e = seg.writer.error { appendError = e.localizedDescription }
+        }
+    }
+
+    /// 把采集时间戳改写成"从 0 开始、且扣掉暂停时长"的时间轴，这样暂停不会在成片里留一段静止/静音
+    private func retimed(_ sampleBuffer: CMSampleBuffer, seg: Segment) -> CMSampleBuffer {
+        let base = seg.startPTS
+        guard base.isValid, base.isNumeric else { return sampleBuffer }
+        let pts = CMSampleBufferGetPresentationTimeStamp(sampleBuffer)
+        guard pts.isValid, pts.isNumeric else { return sampleBuffer }
+        let offset = CMTimeAdd(base, pausedAccum)
+        var newPTS = CMTimeSubtract(pts, offset)
+        if !newPTS.isNumeric { return sampleBuffer }
+        if newPTS < .zero { newPTS = .zero }
+
+        let count = CMSampleBufferGetNumSamples(sampleBuffer)
+        let duration = CMSampleBufferGetDuration(sampleBuffer)
+        var out: CMSampleBuffer?
+        if count <= 1 {
+            var timing = CMSampleTimingInfo(duration: duration,
+                                            presentationTimeStamp: newPTS,
+                                            decodeTimeStamp: .invalid)
+            let st = CMSampleBufferCreateCopyWithNewTiming(allocator: kCFAllocatorDefault,
+                                                           sampleBuffer: sampleBuffer,
+                                                           sampleTimingEntryCount: 1,
+                                                           sampleTimingArray: &timing,
+                                                           sampleBufferOut: &out)
+            if st == noErr, let out { return out }
+            return sampleBuffer
+        }
+        // 音频这种一个 buffer 里塞很多帧的，要逐帧给时间戳
+        let step = duration.isValid && duration.isNumeric
+            ? CMTimeMultiplyByFloat64(duration, multiplier: 1.0 / Double(count))
+            : CMTime(value: 1, timescale: 48000)
+        var timings = [CMSampleTimingInfo](repeating: CMSampleTimingInfo(duration: step,
+                                                                       presentationTimeStamp: newPTS,
+                                                                       decodeTimeStamp: .invalid),
+                                          count: count)
+        for i in 1..<count {
+            timings[i].presentationTimeStamp = CMTimeAdd(newPTS, CMTimeMultiply(step, multiplier: Int32(i)))
+        }
+        let st = timings.withUnsafeBufferPointer { buf -> OSStatus in
+            guard let p = buf.baseAddress else { return -1 }
+            return CMSampleBufferCreateCopyWithNewTiming(allocator: kCFAllocatorDefault,
+                                                          sampleBuffer: sampleBuffer,
+                                                          sampleTimingEntryCount: count,
+                                                          sampleTimingArray: p,
+                                                          sampleBufferOut: &out)
+        }
+        if st == noErr, let out { return out }
+        return sampleBuffer
+    }
+
+    /// 暂停 / 继续
+    func setPaused(_ paused: Bool) {
+        lock.lock(); defer { lock.unlock() }
+        guard paused != isPaused else { return }
+        let now = CMClockGetTime(CMClockGetHostTimeClock())
+        if paused {
+            isPaused = true
+            pauseStartedAt = now
+        } else {
+            if let s = pauseStartedAt {
+                let d = CMTimeSubtract(now, s)
+                if d.isNumeric, d > .zero { pausedAccum = CMTimeAdd(pausedAccum, d) }
+            }
+            pauseStartedAt = nil
+            isPaused = false
         }
     }
 
     /// track 0 = iPad / 设备原声，track 1 = Mac 麦克风（讲解）
     func appendAudio(_ sampleBuffer: CMSampleBuffer, track: Int = 0) {
         lock.lock(); defer { lock.unlock() }
+        guard !isPaused else { return }
         guard let seg = current, seg.writer.status == .writing, seg.started, track < seg.audios.count else { return }
         let input = seg.audios[track]
         guard input.isReadyForMoreMediaData else { return }
-        _ = input.append(sampleBuffer)
+        _ = input.append(retimed(sampleBuffer, seg: seg))
     }
 
     func finish(_ completion: @escaping ([URL], String?) -> Void) {
@@ -421,6 +526,11 @@ final class AudioMonitor {
     var isReady: Bool { running && renderer.status != .failed }
     var hasFailed: Bool { running && renderer.status == .failed }
 
+    /// 0…1，界面上有滑杆直接调
+    var volume: Float = 1.0 {
+        didSet { renderer.volume = max(0, min(1, volume)) }
+    }
+
     func start() {
         lock.lock(); defer { lock.unlock() }
         guard !running else { return }
@@ -428,6 +538,7 @@ final class AudioMonitor {
             synchronizer.addRenderer(renderer)
             attached = true
         }
+        renderer.volume = max(0, min(1, volume))
         synchronizer.setRate(1.0, time: synchronizer.currentTime())
         running = true
         timebaseSet = false
@@ -494,6 +605,15 @@ final class PreviewView: NSView {
     }
     /// 0 = 适应窗口；其它值 = 每个画面像素放大到 N 个屏幕物理像素
     var zoom: Double = 0 { didSet { needsLayout = true } }
+    /// 画面旋转 90°（iPad 竖着用、或设备给的画面是横躺的时候按一下转正）
+    var rotates: Bool = false {
+        didSet {
+            if oldValue != rotates {
+                needsLayout = true
+                UserDefaults.standard.set(rotates, forKey: "previewRotated")
+            }
+        }
+    }
     var onSizeChanged: ((CGSize) -> Void)?
 
     override init(frame frameRect: NSRect) {
@@ -519,26 +639,44 @@ final class PreviewView: NSView {
 
     override func layout() {
         super.layout()
-        let frame: CGRect
-        if pixelSize.width >= 2, pixelSize.height >= 2 {
+        let box = bounds
+        // 旋转后画面在屏幕上的占位是"宽高互换"的
+        let dispSize = (rotates && pixelSize.width >= 2)
+            ? CGSize(width: pixelSize.height, height: pixelSize.width)
+            : pixelSize
+        var frame = box
+        if dispSize.width >= 2, dispSize.height >= 2 {
             let backing = window?.backingScaleFactor ?? 2
             let scale: CGFloat
             if zoom <= 0 {
-                scale = min(bounds.width / pixelSize.width, bounds.height / pixelSize.height)
+                scale = min(box.width / dispSize.width, box.height / dispSize.height)
             } else {
                 scale = CGFloat(zoom) / backing
             }
-            let w = pixelSize.width * scale
-            let h = pixelSize.height * scale
-            frame = CGRect(x: (bounds.width - w) / 2, y: (bounds.height - h) / 2, width: w, height: h)
-        } else {
-            frame = bounds
+            let w = dispSize.width * scale
+            let h = dispSize.height * scale
+            frame = CGRect(x: (box.width - w) / 2, y: (box.height - h) / 2, width: w, height: h)
         }
-        videoLayer.frame = frame
-        imageLayer.frame = frame
+        applyGeometry(to: videoLayer, frame: frame, rotated: rotates)
+        applyGeometry(to: imageLayer, frame: frame, rotated: rotates)
         let backing = window?.backingScaleFactor ?? 2
         targetSize = CGSize(width: max(2, (frame.width * backing).rounded()),
                             height: max(2, (frame.height * backing).rounded()))
+    }
+
+    /// 把图层摆到 frame 里；需要旋转时用图层变换转 90°，bounding box 自动变成 frame 的宽高
+    private func applyGeometry(to target: CALayer, frame: CGRect, rotated: Bool) {
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        if rotated {
+            target.bounds = CGRect(x: 0, y: 0, width: frame.height, height: frame.width)
+            target.transform = CATransform3DMakeRotation(.pi / 2, 0, 0, 1)
+        } else {
+            target.bounds = CGRect(x: 0, y: 0, width: frame.width, height: frame.height)
+            target.transform = CATransform3DIdentity
+        }
+        target.position = CGPoint(x: frame.midX, y: frame.midY)
+        CATransaction.commit()
     }
 
     /// 把画面像素包成 DisplayLayer 能直接吃的 sample buffer（时间戳标成“立即显示”，避免按采集时钟排队）
@@ -596,35 +734,42 @@ final class PreviewView: NSView {
         guard !busy, targetSize.width >= 2 else { return }
         busy = true
         let target = targetSize
+        let rotated = rotates
         let context = PreviewView.sharedContext
         renderQueue.async { [weak self] in
             guard let self else { return }
-            let src = CIImage(cvPixelBuffer: buffer)
+            var img = CIImage(cvPixelBuffer: buffer)
+            if rotated {
+                img = img.transformed(by: CGAffineTransform(rotationAngle: .pi / 2))
+                img = img.transformed(by: CGAffineTransform(translationX: -img.extent.origin.x,
+                                                            y: -img.extent.origin.y))
+            }
+            let src = img
             let sx = target.width / src.extent.width
             let sy = target.height / src.extent.height
-            var img = src
+            var scaled = src
             if abs(1 - sx) > 0.01 || abs(1 - sy) > 0.01 {
                 if let lanczos = CIFilter(name: "CILanczosScaleTransform", parameters: [
                     kCIInputImageKey: src,
                     kCIInputScaleKey: sx,
                     kCIInputAspectRatioKey: sx > 0 ? sy / sx : 1
                 ])?.outputImage {
-                    img = lanczos
+                    scaled = lanczos
                 } else {
-                    img = src.transformed(by: CGAffineTransform(scaleX: sx, y: sy))
+                    scaled = src.transformed(by: CGAffineTransform(scaleX: sx, y: sy))
                 }
                 if let sharp = CIFilter(name: "CISharpenLuminance", parameters: [
-                    kCIInputImageKey: img,
+                    kCIInputImageKey: scaled,
                     kCIInputSharpnessKey: 0.45
                 ])?.outputImage {
-                    img = sharp
+                    scaled = sharp
                 }
             }
             let w = Int(target.width.rounded()), h = Int(target.height.rounded())
             let out = self.outputBuffer(width: w, height: h)
             let canvas = CGRect(x: 0, y: 0, width: CGFloat(w), height: CGFloat(h))
             if let out {
-                context.render(img, to: out, bounds: canvas, colorSpace: CGColorSpaceCreateDeviceRGB())
+                context.render(scaled, to: out, bounds: canvas, colorSpace: CGColorSpaceCreateDeviceRGB())
             }
             DispatchQueue.main.async {
                 if let out { self.imageLayer.contents = out }
@@ -917,6 +1062,26 @@ final class MirrorController: NSObject, AVCaptureVideoDataOutputSampleBufferDele
     private let updateButton = NSButton(title: "检查更新", target: nil, action: nil)
     private var receiver: WirelessReceiver?
     private var pipRecorder: Any?            // PiPScreenRecorder（macOS 15+）
+
+    // v1.5 新增控件
+    private let pauseButton = NSButton(title: "❚❚ 暂停录制", target: nil, action: nil)
+    private let volumeLabel = NSTextField(labelWithString: "音量")
+    private let volumeSlider = NSSlider(value: 1.0, minValue: 0, maxValue: 1.0, target: nil, action: nil)
+    private let levelBar = NSProgressIndicator()
+    private let levelLabel = NSTextField(labelWithString: "— dB")
+    private let rotateButton = NSButton(title: "旋转画面", target: nil, action: nil)
+    private let libraryButton = NSButton(title: "录制列表", target: nil, action: nil)
+    private let dirButton = NSButton(title: "录制目录…", target: nil, action: nil)
+    private let pipCornerPopup = NSPopUpButton(frame: .zero, pullsDown: false)
+    private let pipSizeSlider = NSSlider(value: 0.34, minValue: 0.20, maxValue: 0.50, target: nil, action: nil)
+    private let pipSizeLabel = NSTextField(labelWithString: "34%")
+    private let pipPlaceButton = NSButton(title: "摆放小窗…", target: nil, action: nil)
+    private var libraryWindow: RecordingLibraryWindow?
+    private var pipPanel: PiPLayoutPanel?
+    private var pipOrigin: CGPoint?
+    private var lastLevelUpdate: CFTimeInterval = 0
+    private var pauseBeganAt: Date?
+    private var pausedTotal: TimeInterval = 0
     private var pipStartDate: Date?
     private var secondWindow: SecondMirrorWindow?
     private var autoConvertQueue: [URL] = []
@@ -937,6 +1102,7 @@ final class MirrorController: NSObject, AVCaptureVideoDataOutputSampleBufferDele
     private var devices: [AVCaptureDevice] = []
     private(set) var latestBuffer: CVPixelBuffer?
     private var pixelSize = CGSize.zero
+    private var lastFrameSize = CGSize.zero
 
     // 录制
     private var currentDevice: AVCaptureDevice?
@@ -1107,6 +1273,87 @@ final class MirrorController: NSObject, AVCaptureVideoDataOutputSampleBufferDele
         snapshotButton.keyEquivalent = "s"
         snapshotButton.keyEquivalentModifierMask = [.command]
 
+        // —— v1.5 第二条工具条 ——
+        pauseButton.target = self
+        pauseButton.action = #selector(pauseTapped(_:))
+        pauseButton.bezelStyle = .rounded
+        pauseButton.isEnabled = false
+
+        volumeLabel.font = NSFont.systemFont(ofSize: 11)
+        volumeLabel.textColor = .secondaryLabelColor
+        volumeSlider.target = self
+        volumeSlider.action = #selector(volumeChanged(_:))
+        volumeSlider.isContinuous = true
+        volumeSlider.widthAnchor.constraint(equalToConstant: 90).isActive = true
+        let savedVolume = UserDefaults.standard.object(forKey: "monitorVolume") as? Double ?? 1.0
+        volumeSlider.doubleValue = min(max(savedVolume, 0), 1)
+        audioMonitor.volume = Float(volumeSlider.doubleValue)
+
+        levelBar.style = .bar
+        levelBar.isIndeterminate = false
+        levelBar.minValue = 0
+        levelBar.maxValue = 60
+        levelBar.doubleValue = 0
+        levelBar.controlSize = .small
+        levelBar.widthAnchor.constraint(equalToConstant: 76).isActive = true
+        levelBar.heightAnchor.constraint(equalToConstant: 10).isActive = true
+
+        levelLabel.font = NSFont.monospacedDigitSystemFont(ofSize: 10, weight: .regular)
+        levelLabel.textColor = .secondaryLabelColor
+        levelLabel.widthAnchor.constraint(greaterThanOrEqualToConstant: 52).isActive = true
+
+        rotateButton.target = self
+        rotateButton.action = #selector(rotateTapped(_:))
+        rotateButton.bezelStyle = .rounded
+        rotateButton.setButtonType(.pushOnPushOff)
+        if UserDefaults.standard.bool(forKey: "previewRotated") {
+            rotateButton.state = .on
+            previewView.rotates = true
+        }
+
+        libraryButton.target = self
+        libraryButton.action = #selector(libraryTapped(_:))
+        libraryButton.bezelStyle = .rounded
+
+        dirButton.target = self
+        dirButton.action = #selector(pickDirectory(_:))
+        dirButton.bezelStyle = .rounded
+
+        pipCornerPopup.addItems(withTitles: ["画中画：右下", "画中画：左下", "画中画：右上", "画中画：左上"])
+        let savedCorner = UserDefaults.standard.object(forKey: "pipCorner") as? Int ?? 0
+        pipCornerPopup.selectItem(at: min(max(savedCorner, 0), 3))
+        pipCornerPopup.target = self
+        pipCornerPopup.action = #selector(pipCornerChanged(_:))
+
+        pipSizeSlider.target = self
+        pipSizeSlider.action = #selector(pipSizeChanged(_:))
+        pipSizeSlider.isContinuous = true
+        pipSizeSlider.widthAnchor.constraint(equalToConstant: 90).isActive = true
+        let savedFraction = UserDefaults.standard.object(forKey: "pipWidthFraction") as? Double ?? 0.34
+        pipSizeSlider.doubleValue = min(max(savedFraction, 0.20), 0.50)
+        pipSizeLabel.stringValue = String(format: "%.0f%%", pipSizeSlider.doubleValue * 100)
+        pipSizeLabel.font = NSFont.monospacedDigitSystemFont(ofSize: 10, weight: .regular)
+        pipSizeLabel.textColor = .secondaryLabelColor
+        if let ox = UserDefaults.standard.object(forKey: "pipOriginX") as? Double,
+           let oy = UserDefaults.standard.object(forKey: "pipOriginY") as? Double {
+            pipOrigin = CGPoint(x: ox, y: oy)
+        }
+
+        pipPlaceButton.target = self
+        pipPlaceButton.action = #selector(pipPlaceTapped(_:))
+        pipPlaceButton.bezelStyle = .rounded
+
+        let midBar = NSStackView(views: [pauseButton,
+                                         volumeLabel, volumeSlider,
+                                         levelBar, levelLabel,
+                                         pipCornerPopup, pipPlaceButton, pipSizeSlider, pipSizeLabel,
+                                         rotateButton, libraryButton, dirButton])
+        midBar.orientation = .horizontal
+        midBar.spacing = 8
+        midBar.edgeInsets = NSEdgeInsets(top: 4, left: 10, bottom: 4, right: 10)
+        midBar.translatesAutoresizingMaskIntoConstraints = false
+        rootView.addSubview(midBar)
+
         folderButton.target = self
         folderButton.action = #selector(openFolder(_:))
         folderButton.bezelStyle = .rounded
@@ -1159,7 +1406,11 @@ final class MirrorController: NSObject, AVCaptureVideoDataOutputSampleBufferDele
 
             logLabel.leadingAnchor.constraint(equalTo: rootView.leadingAnchor, constant: 12),
             logLabel.trailingAnchor.constraint(equalTo: rootView.trailingAnchor, constant: -12),
-            logLabel.bottomAnchor.constraint(equalTo: bottomBar.topAnchor, constant: -4),
+            logLabel.bottomAnchor.constraint(equalTo: midBar.topAnchor, constant: -4),
+
+            midBar.leadingAnchor.constraint(equalTo: rootView.leadingAnchor),
+            midBar.trailingAnchor.constraint(equalTo: rootView.trailingAnchor),
+            midBar.bottomAnchor.constraint(equalTo: bottomBar.topAnchor),
 
             bottomBar.leadingAnchor.constraint(equalTo: rootView.leadingAnchor),
             bottomBar.trailingAnchor.constraint(equalTo: rootView.trailingAnchor),
@@ -1180,8 +1431,12 @@ final class MirrorController: NSObject, AVCaptureVideoDataOutputSampleBufferDele
             : "等待 iPad 画面…"
         if let r = recorder, r.isWriting {
             let size = fileSize(of: r.url)
-            let dur = recordStartDate.map { Date().timeIntervalSince($0) } ?? 0
-            text += "　|　录制中 \(humanTime(dur)) · \(humanBytes(size)) · \(r.codec.title)"
+            let dur = recordDuration()
+            if r.isPaused {
+                text += "　|　已暂停（已录 \(humanTime(dur))）· \(humanBytes(size))"
+            } else {
+                text += "　|　录制中 \(humanTime(dur)) · \(humanBytes(size)) · \(r.codec.title)"
+            }
         }
         if let pip = pipRecorder as? PiPScreenRecorder {
             let dur = pipStartDate.map { Date().timeIntervalSince($0) } ?? 0
@@ -1189,10 +1444,22 @@ final class MirrorController: NSObject, AVCaptureVideoDataOutputSampleBufferDele
         }
         infoLabel.stringValue = text
         if let r = recorder, r.droppedFrames > 0 {
-            recordLabel.stringValue = "● REC 丢帧 \(r.droppedFrames)"
+            recordLabel.stringValue = r.isPaused ? "❚❚ PAUSE" : "● REC 丢帧 \(r.droppedFrames)"
         } else {
-            recordLabel.stringValue = recorder == nil ? "" : "● REC"
+            recordLabel.stringValue = recorder == nil ? "" : (r_isPaused() ? "❚❚ PAUSE" : "● REC")
         }
+    }
+
+    private func r_isPaused() -> Bool {
+        recorder?.isPaused == true
+    }
+
+    /// 录制时长（扣掉暂停的部分）
+    private func recordDuration() -> Double {
+        guard let start = recordStartDate else { return 0 }
+        var elapsed = Date().timeIntervalSince(start) - pausedTotal
+        if let p = pauseBeganAt { elapsed -= Date().timeIntervalSince(p) }
+        return max(0, elapsed)
     }
 
     /// 录制前/录制中的磁盘余量（字节）
@@ -1504,6 +1771,7 @@ final class MirrorController: NSObject, AVCaptureVideoDataOutputSampleBufferDele
         micOutput = nil
         previewView.pixelSize = .zero
         pixelSize = .zero
+        lastFrameSize = .zero
         latestBuffer = nil
         mirrorButton.title = "开始镜像"
         updateInfoLabel()
@@ -1547,6 +1815,7 @@ final class MirrorController: NSObject, AVCaptureVideoDataOutputSampleBufferDele
     private func handleAudio(_ sampleBuffer: CMSampleBuffer) {
         recorder?.appendAudio(sampleBuffer, track: 0)
         (pipRecorder as? PiPScreenRecorder)?.appendPadAudio(sampleBuffer)
+        updateAudioLevel(sampleBuffer)
 
         guard monitorCheck.state == .on else {
             audioMonitor.stop()
@@ -1566,8 +1835,42 @@ final class MirrorController: NSObject, AVCaptureVideoDataOutputSampleBufferDele
         audioMonitor.enqueue(sampleBuffer)
     }
 
-    @objc private func monitorChanged(_ sender: Any?) {
-        if monitorCheck.state == .off {
+    /// 音频电平表：看峰值 dBFS，防止 iPad 音量拉爆了录成失真
+    private func updateAudioLevel(_ sampleBuffer: CMSampleBuffer) {
+        let now = CACurrentMediaTime()
+        guard now - lastLevelUpdate > 0.06 else { return }
+        lastLevelUpdate = now
+        guard let dataBuffer = CMSampleBufferGetDataBuffer(sampleBuffer) else { return }
+        var length = 0
+        var pointer: UnsafeMutablePointer<Int8>?
+        let status = CMBlockBufferGetDataPointer(dataBuffer, atOffset: 0, lengthAtOffsetOut: nil,
+                                                 totalLengthOut: &length, dataPointerOut: &pointer)
+        guard status == noErr, let pointer, length >= 4 else { return }
+        let count = length / 4
+        let samples = UnsafeRawPointer(pointer).assumingMemoryBound(to: Float.self)
+        var peak: Float = 0
+        var i = 0
+        while i < count {
+            let v = abs(samples[i])
+            if v > peak { peak = v }
+            i += 1
+        }
+        let db = 20 * log10(Double(max(peak, 0.000_001)))
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            let clamped = min(max(db, -60), 0)
+            self.levelBar.doubleValue = clamped + 60
+            if peak < 0.000_01 {
+                self.levelLabel.stringValue = "— dB"
+                self.levelLabel.textColor = .secondaryLabelColor
+            } else {
+                self.levelLabel.stringValue = String(format: "%.0f dB", db)
+                self.levelLabel.textColor = db > -1 ? .systemRed : (db > -6 ? .systemOrange : .secondaryLabelColor)
+            }
+        }
+    }
+
+    @objc private func monitorChanged(_ sender: Any?) {        if monitorCheck.state == .off {
             audioMonitor.stop()
             log("已关闭 Mac 端声音播放")
         } else {
@@ -1588,6 +1891,29 @@ final class MirrorController: NSObject, AVCaptureVideoDataOutputSampleBufferDele
 
         latestBuffer = buffer
         recorder?.appendVideo(sampleBuffer)
+
+        // 竖屏 / 横屏自动适配：设备的画面尺寸一变（iPad 转了方向），预览和窗口布局立刻跟着变
+        let frameSize = CGSize(width: w, height: h)
+        if frameSize != lastFrameSize {
+            let previous = lastFrameSize
+            lastFrameSize = frameSize
+            let isPortrait = h > w
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
+                if previous.width >= 2 {
+                    let shape = isPortrait ? "竖屏" : "横屏"
+                    self.log("画面尺寸变为 \(w) × \(h)（\(shape)），预览已自动适配。若方向是横躺的，点「旋转画面」转正。")
+                    // 设备已经把方向翻好了，手动旋转就别再叠一层
+                    if (isPortrait && self.previewView.rotates) || (!isPortrait && self.previewView.rotates && previous.height > previous.width) {
+                        self.previewView.rotates = false
+                        self.castView?.rotates = false
+                        self.rotateButton.state = .off
+                    }
+                } else {
+                    self.log("收到画面：\(w) × \(h)")
+                }
+            }
+        }
 
         if !loggedNativeCheck, let dev = currentDevice {
             loggedNativeCheck = true
@@ -1671,8 +1997,12 @@ final class MirrorController: NSObject, AVCaptureVideoDataOutputSampleBufferDele
                 }
                 recorder = r
                 recordStartDate = Date()
+                pauseBeganAt = nil
+                pausedTotal = 0
                 recordButton.title = "■ 停止录制"
                 recordLabel.stringValue = "● REC"
+                pauseButton.title = "❚❚ 暂停录制"
+                pauseButton.isEnabled = true
                 startRecordTimer()
                 let tracks = (audioCheck.state == .on ? 1 : 0) + (micOn ? 1 : 0)
                 log("开始录制：\(url.lastPathComponent)（\(codec.title)，\(Int(size.width))×\(Int(size.height))，音轨 \(tracks) 条）")
@@ -1688,6 +2018,7 @@ final class MirrorController: NSObject, AVCaptureVideoDataOutputSampleBufferDele
     }
 
     var isRecordingActive: Bool { recorder != nil }
+    var isRecordingPaused: Bool { recorder?.isPaused == true }
 
     func stopRecording(completion: (() -> Void)? = nil) {
         guard let r = recorder else { completion?(); return }
@@ -1695,7 +2026,11 @@ final class MirrorController: NSObject, AVCaptureVideoDataOutputSampleBufferDele
         recordTimer = nil
         recorder = nil
         recordStartDate = nil
+        pauseBeganAt = nil
+        pausedTotal = 0
         recordButton.title = "● 开始录制"
+        pauseButton.title = "❚❚ 暂停录制"
+        pauseButton.isEnabled = false
         recordLabel.stringValue = ""
         let convert = autoConvertCheck.state == .on
         r.finish { urls, error in
@@ -1775,6 +2110,136 @@ final class MirrorController: NSObject, AVCaptureVideoDataOutputSampleBufferDele
         }
     }
 
+    // MARK: 暂停 / 音量 / 旋转 / 录制目录 / 录制列表 / 画中画布局
+
+    @objc private func pauseTapped(_ sender: Any?) {
+        togglePause()
+    }
+
+    func togglePause() {
+        guard let r = recorder else {
+            log("还没在录制，先点「开始录制」。")
+            return
+        }
+        let next = !r.isPaused
+        r.setPaused(next)
+        if next {
+            pauseBeganAt = Date()
+            pauseButton.title = "▶︎ 继续录制"
+            recordButton.isEnabled = true
+            log("录制已暂停（这一段不会出现在成片里，继续后无缝接着录）。")
+        } else {
+            if let p = pauseBeganAt { pausedTotal += Date().timeIntervalSince(p) }
+            pauseBeganAt = nil
+            pauseButton.title = "❚❚ 暂停录制"
+            log("已继续录制。")
+        }
+        updateInfoLabel()
+    }
+
+    @objc private func volumeChanged(_ sender: Any?) {
+        let v = volumeSlider.doubleValue
+        audioMonitor.volume = Float(v)
+        UserDefaults.standard.set(v, forKey: "monitorVolume")
+        volumeLabel.stringValue = v >= 0.999 ? "音量 100%" : String(format: "音量 %.0f%%", v * 100)
+    }
+
+    @objc private func rotateTapped(_ sender: Any?) {
+        let on = rotateButton.state == .on
+        previewView.rotates = on
+        castView?.rotates = on
+        log(on ? "画面已旋转 90°（下次启动会记住）。" : "画面已恢复原始方向。")
+    }
+
+    @objc private func libraryTapped(_ sender: Any?) {
+        if libraryWindow == nil { libraryWindow = RecordingLibraryWindow() }
+        libraryWindow?.show()
+    }
+
+    @objc private func pickDirectory(_ sender: Any?) {
+        let panel = NSOpenPanel()
+        panel.canChooseFiles = false
+        panel.canChooseDirectories = true
+        panel.canCreateDirectories = true
+        panel.prompt = "用这个文件夹"
+        panel.message = "选一个保存录制文件的文件夹（可以选外置硬盘，别选网络盘）"
+        panel.directoryURL = recordingsDirectory()
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        setRecordingsDirectory(url)
+        log("录制目录已改为：\(url.path)（之后的录制都会存这里）")
+    }
+
+    @objc private func pipCornerChanged(_ sender: Any?) {
+        let idx = pipCornerPopup.indexOfSelectedItem
+        UserDefaults.standard.set(idx, forKey: "pipCorner")
+        pipOrigin = nil
+        UserDefaults.standard.removeObject(forKey: "pipOriginX")
+        UserDefaults.standard.removeObject(forKey: "pipOriginY")
+        applyPiPSettings()
+        let titles = ["右下角", "左下角", "右上角", "左上角"]
+        log("画中画位置改为\(titles[min(max(idx, 0), 3)])。")
+    }
+
+    @objc private func pipSizeChanged(_ sender: Any?) {
+        let f = pipSizeSlider.doubleValue
+        pipSizeLabel.stringValue = String(format: "%.0f%%", f * 100)
+        UserDefaults.standard.set(f, forKey: "pipWidthFraction")
+        applyPiPSettings()
+    }
+
+    @objc private func pipPlaceTapped(_ sender: Any?) {
+        let screens = NSScreen.screens
+        let idx = min(max(0, castScreenPopup.indexOfSelectedItem), max(0, screens.count - 1))
+        let screen = screens.indices.contains(idx) ? screens[idx] : (NSScreen.main ?? screens.first)
+        var sSize = CGSize(width: 2560, height: 1440)
+        if let sc = screen,
+           let mode = CGDisplayCopyDisplayMode((sc.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?.uint32Value ?? 0),
+           mode.pixelWidth > 0 {
+            sSize = CGSize(width: mode.pixelWidth, height: mode.pixelHeight)
+        }
+        let padSize = pixelSize.width >= 2 ? pixelSize : CGSize(width: 1718, height: 1200)
+        let start = currentPiPOrigin(screenSize: sSize, padSize: padSize)
+        let panel = PiPLayoutPanel(screenSize: sSize, padSize: padSize,
+                                   origin: start, widthFraction: pipSizeSlider.doubleValue) { [weak self] origin, fraction in
+            guard let self else { return }
+            UserDefaults.standard.set(Double(origin.x), forKey: "pipOriginX")
+            UserDefaults.standard.set(Double(origin.y), forKey: "pipOriginY")
+            self.pipOrigin = origin
+            if abs(fraction - self.pipSizeSlider.doubleValue) > 0.001 {
+                self.pipSizeSlider.doubleValue = fraction
+                self.pipSizeLabel.stringValue = String(format: "%.0f%%", fraction * 100)
+                UserDefaults.standard.set(fraction, forKey: "pipWidthFraction")
+            }
+            self.applyPiPSettings()
+        }
+        pipPanel = panel
+        panel.show()
+        log("在「拖动 iPad 小窗」面板里拖动蓝色小窗即可定位，松手立即生效。")
+    }
+
+    /// 当前小窗归一化位置（没设过就按选中的角落算）
+    private func currentPiPOrigin(screenSize: CGSize, padSize: CGSize) -> CGPoint {
+        if let o = pipOrigin { return o }
+        let fraction = pipSizeSlider.doubleValue
+        let padW = screenSize.width * CGFloat(fraction)
+        let aspect = padSize.width > 1 ? padSize.height / padSize.width : 0.7
+        let padH = padW * aspect
+        let marginX = 0.028
+        let marginY = (0.028 * screenSize.width) / max(1, screenSize.height)
+        switch pipCornerPopup.indexOfSelectedItem {
+        case 1: return CGPoint(x: marginX, y: marginY)
+        case 2: return CGPoint(x: 1 - marginX - Double(padW / screenSize.width), y: 1 - marginY - Double(padH / screenSize.height))
+        case 3: return CGPoint(x: marginX, y: 1 - marginY - Double(padH / screenSize.height))
+        default: return CGPoint(x: 1 - marginX - Double(padW / screenSize.width), y: marginY)
+        }
+    }
+
+    private func applyPiPSettings() {
+        guard let pip = pipRecorder as? PiPScreenRecorder else { return }
+        pip.pipWidthFraction = pipSizeSlider.doubleValue
+        pip.pipOrigin = pipOrigin
+    }
+
     // MARK: 投屏
 
     @objc private func castTapped(_ sender: Any?) {
@@ -1799,6 +2264,7 @@ final class MirrorController: NSObject, AVCaptureVideoDataOutputSampleBufferDele
         win.level = .normal
         let v = PreviewView(frame: screen.frame)
         v.zoom = 0
+        v.rotates = rotateButton.state == .on
         v.pixelSize = pixelSize
         if let latest = latestBuffer {
             v.show(pixelBuffer: latest, displayBuffer: PreviewView.makeDisplayBuffer(latest),
@@ -1966,6 +2432,8 @@ final class MirrorController: NSObject, AVCaptureVideoDataOutputSampleBufferDele
                 let rec = PiPScreenRecorder()
                 rec.onEvent = { [weak self] msg in DispatchQueue.main.async { self?.log(msg) } }
                 rec.iPadFrameProvider = { [weak self] in self?.latestBuffer }
+                rec.pipWidthFraction = self.pipSizeSlider.doubleValue
+                rec.pipOrigin = self.pipOrigin
                 try await rec.start(display: display, codec: codec, url: url, fps: fps)
                 await MainActor.run {
                     self.pipRecorder = rec
@@ -2064,6 +2532,12 @@ final class MirrorController: NSObject, AVCaptureVideoDataOutputSampleBufferDele
     }
 
     func snapshotFromMenu() { snapshotTapped(nil) }
+
+    func togglePauseFromMenu() { togglePause() }
+
+    func openLibraryFromMenu() { libraryTapped(nil) }
+
+    func pickDirectoryFromMenu() { pickDirectory(nil) }
 
     @objc private func wirelessTapped(_ sender: Any?) {
         if let r = receiver, r.isRunning {
@@ -2212,9 +2686,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         menu.addItem(withTitle: "显示主窗口", action: #selector(showWindow(_:)), keyEquivalent: "")
         menu.addItem(.separator())
         menu.addItem(withTitle: "开始 / 停止录制　⌘⇧R", action: #selector(menuToggleRecord(_:)), keyEquivalent: "")
+        menu.addItem(withTitle: "暂停 / 继续录制　⌘⇧P", action: #selector(menuTogglePause(_:)), keyEquivalent: "")
         menu.addItem(withTitle: "开始 / 停止镜像　⌘⇧M", action: #selector(menuToggleMirror(_:)), keyEquivalent: "")
         menu.addItem(withTitle: "截图　⌘⇧S", action: #selector(menuSnapshot(_:)), keyEquivalent: "")
         menu.addItem(.separator())
+        menu.addItem(withTitle: "录制列表…", action: #selector(menuLibrary(_:)), keyEquivalent: "")
+        menu.addItem(withTitle: "更改录制目录…", action: #selector(menuPickDirectory(_:)), keyEquivalent: "")
         menu.addItem(withTitle: "打开录制文件夹", action: #selector(menuOpenFolder(_:)), keyEquivalent: "")
         menu.addItem(.separator())
         menu.addItem(withTitle: "退出 ScreenLink", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "")
@@ -2225,12 +2702,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     func menuWillOpen(_ menu: NSMenu) {
         let recording = controller?.isRecordingActive == true
+        let paused = controller?.isRecordingPaused == true
         for item in menu.items {
             if item.action == #selector(menuToggleRecord(_:)) {
                 item.title = recording ? "停止录制　⌘⇧R" : "开始录制　⌘⇧R"
             }
+            if item.action == #selector(menuTogglePause(_:)) {
+                item.title = paused ? "继续录制　⌘⇧P" : "暂停录制　⌘⇧P"
+                item.isEnabled = recording
+            }
         }
-        statusItem?.button?.title = recording ? "◉ REC" : "◉"
+        statusItem?.button?.title = recording ? (paused ? "◉ PAUSE" : "◉ REC") : "◉"
     }
 
     private func registerHotKeys() {
@@ -2244,6 +2726,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         HotKeyCenter.shared.register(keyCode: UInt32(kVK_ANSI_S), modifiers: UInt32(cmdKey | shiftKey)) { [weak self] in
             self?.controller?.snapshotFromMenu()
         }
+        HotKeyCenter.shared.register(keyCode: UInt32(kVK_ANSI_P), modifiers: UInt32(cmdKey | shiftKey)) { [weak self] in
+            self?.controller?.togglePauseFromMenu()
+        }
     }
 
     @objc private func showWindow(_ sender: Any?) {
@@ -2252,8 +2737,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     @objc private func menuToggleRecord(_ sender: Any?) { controller?.toggleRecordFromMenu() }
+    @objc private func menuTogglePause(_ sender: Any?) { controller?.togglePauseFromMenu() }
     @objc private func menuToggleMirror(_ sender: Any?) { controller?.toggleMirrorFromMenu() }
     @objc private func menuSnapshot(_ sender: Any?) { controller?.snapshotFromMenu() }
+    @objc private func menuLibrary(_ sender: Any?) { controller?.openLibraryFromMenu() }
+    @objc private func menuPickDirectory(_ sender: Any?) { controller?.pickDirectoryFromMenu() }
     @objc private func menuOpenFolder(_ sender: Any?) { NSWorkspace.shared.open(recordingsDirectory()) }
 
     /// 关窗口不退出，程序留在菜单栏（点 ◉ 还能继续录）
@@ -2368,6 +2856,54 @@ if CommandLine.arguments.contains("--probe") {
     let auds = AVCaptureDevice.DiscoverySession(deviceTypes: audioTypes, mediaType: .audio, position: .unspecified).devices
     print("音频源（\(auds.count)）：")
     for d in auds { print("  - \(d.localizedName)") }
+    exit(0)
+}
+
+if CommandLine.arguments.contains("--pausetest") {
+    // 验证"暂停后时间轴压掉"：30 帧 → 暂停 1.2 秒 → 再 30 帧，成片应该是 2.0 秒左右，而不是 3.2 秒
+    enableIOSScreenCaptureDevices()
+    let size = CGSize(width: 1280, height: 720)
+    let url = recordingsDirectory().appendingPathComponent("_pausetest.mov")
+    try? FileManager.default.removeItem(at: url)
+    let r = Recorder()
+    do {
+        try r.start(url: url, size: size, codec: .hevcHigh, fps: 30, withAudio: false)
+    } catch {
+        print("启动失败：\(error.localizedDescription)")
+        exit(1)
+    }
+    var pts = CMTime.zero
+    for i in 0..<30 {
+        if let sb = makeTestSampleBuffer(size: size, pts: pts, phase: i) { r.appendVideo(sb) }
+        pts = CMTimeAdd(pts, CMTime(value: 1, timescale: 30))
+        usleep(33_000)
+    }
+    r.setPaused(true)
+    usleep(1_200_000)                 // 暂停 1.2 秒（这期间一帧都不写）
+    r.setPaused(false)
+    pts = CMTimeAdd(pts, CMTime(value: 12, timescale: 10))   // 采集时间戳继续往前跳 1.2 秒
+    for i in 30..<60 {
+        if let sb = makeTestSampleBuffer(size: size, pts: pts, phase: i) { r.appendVideo(sb) }
+        pts = CMTimeAdd(pts, CMTime(value: 1, timescale: 30))
+        usleep(33_000)
+    }
+    var outURL: URL?
+    var done = false
+    r.finish { us, _ in outURL = us.first; done = true }
+    // finish 的回调排在主队列上，这里必须泵着主队列等，不能 sem.wait 死等
+    let deadline = Date().addingTimeInterval(30)
+    while !done && Date() < deadline {
+        RunLoop.current.run(mode: .default, before: Date().addingTimeInterval(0.05))
+    }
+    if let u = outURL {
+        let asset = AVURLAsset(url: u)
+        let secs = CMTimeGetSeconds(asset.duration)
+        print(String(format: "暂停测试：时长 %.2f 秒（不含暂停应约 2.0 秒，含暂停会到 3.2 秒左右）· %@",
+                     secs, humanBytes(fileSize(of: u))))
+        try? FileManager.default.removeItem(at: u)
+    } else {
+        print("暂停测试：写入失败")
+    }
     exit(0)
 }
 

@@ -295,7 +295,10 @@ final class PiPScreenRecorder: NSObject, SCStreamOutput {
     private let lock = NSLock()
     private var sessionStarted = false
     private(set) var url: URL?
-    private(set) var pipWidthFraction: Double = 0.34
+    /// 小窗宽度占屏幕宽的比例（0.2…0.5）
+    var pipWidthFraction: Double = 0.34
+    /// 小窗左下角的归一化位置（0…1，原点左下，和成片坐标一致）；nil 表示用默认右下角
+    var pipOrigin: CGPoint? = nil
     var onEvent: ((String) -> Void)?
     /// 由主控制器提供最新的 iPad 画面
     var iPadFrameProvider: (() -> CVPixelBuffer?)?
@@ -428,14 +431,22 @@ final class PiPScreenRecorder: NSObject, SCStreamOutput {
 
         if let provider = iPadFrameProvider, let pad = provider() {
             var padCI = CIImage(cvPixelBuffer: pad)
-            let targetW = size.width * pipWidthFraction
+            let targetW = size.width * CGFloat(pipWidthFraction)
             let scale = targetW / padCI.extent.width
             padCI = padCI.transformed(by: CGAffineTransform(scaleX: scale, y: scale))
             let margin = size.width * 0.028
-            let rect = CGRect(x: size.width - padCI.extent.width - margin,
-                              y: margin,
-                              width: padCI.extent.width,
-                              height: padCI.extent.height)
+            let padW = padCI.extent.width
+            let padH = padCI.extent.height
+            var x = size.width - padW - margin
+            var y = margin
+            if let o = pipOrigin {
+                x = o.x * size.width
+                y = o.y * size.height
+            }
+            // 别让白边超出画面
+            x = min(max(x, 0), max(0, size.width - padW))
+            y = min(max(y, 0), max(0, size.height - padH))
+            let rect = CGRect(x: x, y: y, width: padW, height: padH)
             let border = CIImage(color: CIColor.white).cropped(to: rect.insetBy(dx: -5, dy: -5))
             let moved = padCI.transformed(by: CGAffineTransform(translationX: rect.origin.x, y: rect.origin.y))
             composed = moved.composited(over: border.composited(over: composed))
