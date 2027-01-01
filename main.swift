@@ -1101,6 +1101,7 @@ final class MirrorController: NSObject, AVCaptureVideoDataOutputSampleBufferDele
     private let infoLabel = NSTextField(labelWithString: "未连接设备")
     private let recordLabel = NSTextField(labelWithString: "")
     private let logLabel = NSTextField(labelWithString: "")
+    private let hintLabel = NSTextField(labelWithString: "")
     private let previewView = PreviewView()
     /// 当前接的设备叫什么（iPhone / iPad / iPod / 设备），界面文案和文件命名都跟着它走
     private var deviceNoun = "设备"
@@ -1252,15 +1253,6 @@ final class MirrorController: NSObject, AVCaptureVideoDataOutputSampleBufferDele
         updateButton.action = #selector(updateTapped(_:))
         updateButton.bezelStyle = .rounded
 
-        let topBar = NSStackView(views: [devicePopup, refreshButton, mirrorButton, zoomPopup,
-                                         castScreenPopup, castButton,
-                                         screenRecButton, pipButton, wirelessButton, airplayButton,
-                                         secondButton, updateButton])
-        topBar.orientation = .horizontal
-        topBar.spacing = 8
-        topBar.edgeInsets = NSEdgeInsets(top: 6, left: 10, bottom: 6, right: 10)
-        topBar.translatesAutoresizingMaskIntoConstraints = false
-
         // 底部工具条
         recordButton.target = self
         recordButton.action = #selector(toggleRecord(_:))
@@ -1361,17 +1353,6 @@ final class MirrorController: NSObject, AVCaptureVideoDataOutputSampleBufferDele
         pipPlaceButton.action = #selector(pipPlaceTapped(_:))
         pipPlaceButton.bezelStyle = .rounded
 
-        let midBar = NSStackView(views: [pauseButton,
-                                         volumeLabel, volumeSlider,
-                                         levelBar, levelLabel,
-                                         pipCornerPopup, pipPlaceButton, pipSizeSlider, pipSizeLabel,
-                                         rotateButton, libraryButton, dirButton])
-        midBar.orientation = .horizontal
-        midBar.spacing = 8
-        midBar.edgeInsets = NSEdgeInsets(top: 4, left: 10, bottom: 4, right: 10)
-        midBar.translatesAutoresizingMaskIntoConstraints = false
-        rootView.addSubview(midBar)
-
         folderButton.target = self
         folderButton.action = #selector(openFolder(_:))
         folderButton.bezelStyle = .rounded
@@ -1383,14 +1364,6 @@ final class MirrorController: NSObject, AVCaptureVideoDataOutputSampleBufferDele
         recordLabel.font = NSFont.monospacedDigitSystemFont(ofSize: 11, weight: .semibold)
         recordLabel.textColor = .systemRed
 
-        let bottomBar = NSStackView(views: [recordButton, codecPopup, audioCheck, micCheck, monitorCheck,
-                                            enhanceCheck, autoConvertCheck, snapshotButton, infoLabel,
-                                            recordLabel, folderButton])
-        bottomBar.orientation = .horizontal
-        bottomBar.spacing = 8
-        bottomBar.edgeInsets = NSEdgeInsets(top: 6, left: 10, bottom: 6, right: 10)
-        bottomBar.translatesAutoresizingMaskIntoConstraints = false
-
         logLabel.font = NSFont.systemFont(ofSize: 11)
         logLabel.textColor = .tertiaryLabelColor
         logLabel.lineBreakMode = .byTruncatingTail
@@ -1399,6 +1372,7 @@ final class MirrorController: NSObject, AVCaptureVideoDataOutputSampleBufferDele
         previewView.translatesAutoresizingMaskIntoConstraints = false
         previewView.onSizeChanged = { [weak self] size in
             self?.pixelSize = size
+            self?.hintLabel.isHidden = size.width >= 2
             self?.updateInfoLabel()
         }
         previewView.onZoomChanged = { [weak self] z in
@@ -1411,33 +1385,173 @@ final class MirrorController: NSObject, AVCaptureVideoDataOutputSampleBufferDele
         }
         applyDeviceNaming()
 
-        rootView.addSubview(topBar)
-        rootView.addSubview(previewView)
-        rootView.addSubview(bottomBar)
-        rootView.addSubview(logLabel)
+        applyGlyphs()
+
+        // —— 卡片式布局：按用途分组，每组一张圆角卡，标题在卡内 ——
+        let deviceCard = makeCard("设备", [devicePopup, refreshButton, mirrorButton])
+        let displayCard = makeCard("画面", [zoomPopup, castScreenPopup, castButton])
+        let wirelessCard = makeCard("无线 / 多设备", [wirelessButton, airplayButton, secondButton])
+        let wholeScreenCard = makeCard("整屏录制", [screenRecButton, pipButton])
+
+        let recordCard = makeCard("录制", [recordButton, codecPopup, snapshotButton, pauseButton])
+        let audioCard = makeCard("音频", [audioCheck, micCheck, monitorCheck, enhanceCheck, autoConvertCheck])
+        let volumeCard = makeCard("音量 · 电平", [volumeLabel, volumeSlider, levelBar, levelLabel])
+
+        let pipCard = makeCard("画中画", [pipCornerPopup, pipPlaceButton, pipSizeSlider, pipSizeLabel])
+        let outputCard = makeCard("画面与输出", [rotateButton, libraryButton, dirButton, folderButton])
+
+        let row1 = makeRow([deviceCard, displayCard, wirelessCard, wholeScreenCard])
+        let row2 = makeRow([recordCard, audioCard, volumeCard])
+        let row3 = makeRow([pipCard, outputCard])
+
+        // 预览：放进带描边的圆角容器里，和卡片视觉一致
+        let previewBox = CardView()
+        previewBox.cornerRadius = 12
+        previewBox.translatesAutoresizingMaskIntoConstraints = false
+        previewBox.addSubview(previewView)
+        previewView.translatesAutoresizingMaskIntoConstraints = false
+
+        // 没画面时在预览中央给一句提示，有画面就藏起来
+        hintLabel.stringValue = "选好设备后点「开始镜像」"
+        hintLabel.font = NSFont.systemFont(ofSize: 13)
+        hintLabel.textColor = .tertiaryLabelColor
+        hintLabel.alignment = .center
+        hintLabel.translatesAutoresizingMaskIntoConstraints = false
+        previewBox.addSubview(hintLabel)
+
+        // 底栏：日志在左，状态居中，检查更新贴右侧
+        let footerSpacer = NSView()
+        footerSpacer.setContentHuggingPriority(NSLayoutConstraint.Priority(1), for: .horizontal)
+        let footer = makeRow([logLabel, infoLabel, recordLabel, footerSpacer, updateButton])
+        footer.edgeInsets = NSEdgeInsets(top: 2, left: 4, bottom: 2, right: 4)
+        logLabel.setContentHuggingPriority(NSLayoutConstraint.Priority(1), for: .horizontal)
+        logLabel.setContentCompressionResistancePriority(NSLayoutConstraint.Priority(200), for: .horizontal)
+        infoLabel.setContentHuggingPriority(NSLayoutConstraint.Priority(700), for: .horizontal)
+        infoLabel.setContentCompressionResistancePriority(NSLayoutConstraint.Priority(700), for: .horizontal)
+
+        rootView.addSubview(row1)
+        rootView.addSubview(previewBox)
+        rootView.addSubview(row2)
+        rootView.addSubview(row3)
+        rootView.addSubview(footer)
 
         NSLayoutConstraint.activate([
-            topBar.topAnchor.constraint(equalTo: rootView.topAnchor),
-            topBar.leadingAnchor.constraint(equalTo: rootView.leadingAnchor),
-            topBar.trailingAnchor.constraint(equalTo: rootView.trailingAnchor),
+            row1.topAnchor.constraint(equalTo: rootView.topAnchor, constant: 12),
+            row1.leadingAnchor.constraint(equalTo: rootView.leadingAnchor, constant: 12),
+            row1.trailingAnchor.constraint(equalTo: rootView.trailingAnchor, constant: -12),
 
-            previewView.topAnchor.constraint(equalTo: topBar.bottomAnchor),
-            previewView.leadingAnchor.constraint(equalTo: rootView.leadingAnchor),
-            previewView.trailingAnchor.constraint(equalTo: rootView.trailingAnchor),
-            previewView.bottomAnchor.constraint(equalTo: logLabel.topAnchor, constant: -2),
+            previewBox.topAnchor.constraint(equalTo: row1.bottomAnchor, constant: 10),
+            previewBox.leadingAnchor.constraint(equalTo: rootView.leadingAnchor, constant: 12),
+            previewBox.trailingAnchor.constraint(equalTo: rootView.trailingAnchor, constant: -12),
+            previewBox.heightAnchor.constraint(greaterThanOrEqualToConstant: 180),
 
-            logLabel.leadingAnchor.constraint(equalTo: rootView.leadingAnchor, constant: 12),
-            logLabel.trailingAnchor.constraint(equalTo: rootView.trailingAnchor, constant: -12),
-            logLabel.bottomAnchor.constraint(equalTo: midBar.topAnchor, constant: -4),
+            hintLabel.centerXAnchor.constraint(equalTo: previewBox.centerXAnchor),
+            hintLabel.centerYAnchor.constraint(equalTo: previewBox.centerYAnchor),
 
-            midBar.leadingAnchor.constraint(equalTo: rootView.leadingAnchor),
-            midBar.trailingAnchor.constraint(equalTo: rootView.trailingAnchor),
-            midBar.bottomAnchor.constraint(equalTo: bottomBar.topAnchor),
+            previewView.topAnchor.constraint(equalTo: previewBox.topAnchor, constant: 1),
+            previewView.leadingAnchor.constraint(equalTo: previewBox.leadingAnchor, constant: 1),
+            previewView.trailingAnchor.constraint(equalTo: previewBox.trailingAnchor, constant: -1),
+            previewView.bottomAnchor.constraint(equalTo: previewBox.bottomAnchor, constant: -1),
 
-            bottomBar.leadingAnchor.constraint(equalTo: rootView.leadingAnchor),
-            bottomBar.trailingAnchor.constraint(equalTo: rootView.trailingAnchor),
-            bottomBar.bottomAnchor.constraint(equalTo: rootView.bottomAnchor)
+            row2.topAnchor.constraint(equalTo: previewBox.bottomAnchor, constant: 10),
+            row2.leadingAnchor.constraint(equalTo: rootView.leadingAnchor, constant: 12),
+            row2.trailingAnchor.constraint(equalTo: rootView.trailingAnchor, constant: -12),
+
+            row3.topAnchor.constraint(equalTo: row2.bottomAnchor, constant: 8),
+            row3.leadingAnchor.constraint(equalTo: rootView.leadingAnchor, constant: 12),
+            row3.trailingAnchor.constraint(equalTo: rootView.trailingAnchor, constant: -12),
+
+            footer.topAnchor.constraint(equalTo: row3.bottomAnchor, constant: 6),
+            footer.leadingAnchor.constraint(equalTo: rootView.leadingAnchor, constant: 12),
+            footer.trailingAnchor.constraint(equalTo: rootView.trailingAnchor, constant: -12),
+            footer.bottomAnchor.constraint(equalTo: rootView.bottomAnchor, constant: -10)
         ])
+    }
+
+    /// 一行卡片：左对齐排布，剩余空间留在右侧
+    private func makeRow(_ cards: [NSView]) -> NSStackView {
+        let row = NSStackView(views: cards)
+        row.orientation = .horizontal
+        row.spacing = 10
+        row.alignment = .top
+        row.translatesAutoresizingMaskIntoConstraints = false
+        let spacer = NSView()
+        spacer.setContentHuggingPriority(NSLayoutConstraint.Priority(1), for: .horizontal)
+        spacer.setContentCompressionResistancePriority(NSLayoutConstraint.Priority(1), for: .horizontal)
+        row.addArrangedSubview(spacer)
+        return row
+    }
+
+    /// 一张卡：小标题 + 一排控件
+    private func makeCard(_ title: String, _ views: [NSView]) -> NSView {
+        let caption = NSTextField(labelWithString: title)
+        caption.font = NSFont.systemFont(ofSize: 10, weight: .semibold)
+        caption.textColor = .secondaryLabelColor
+
+        let row = NSStackView(views: views)
+        row.orientation = .horizontal
+        row.spacing = 8
+        row.alignment = .centerY
+
+        let col = NSStackView(views: [caption, row])
+        col.orientation = .vertical
+        col.alignment = .leading
+        col.spacing = 5
+        col.translatesAutoresizingMaskIntoConstraints = false
+
+        let box = CardView()
+        box.translatesAutoresizingMaskIntoConstraints = false
+        box.addSubview(col)
+        NSLayoutConstraint.activate([
+            col.leadingAnchor.constraint(equalTo: box.leadingAnchor, constant: 11),
+            col.trailingAnchor.constraint(equalTo: box.trailingAnchor, constant: -11),
+            col.topAnchor.constraint(equalTo: box.topAnchor, constant: 7),
+            col.bottomAnchor.constraint(equalTo: box.bottomAnchor, constant: -8)
+        ])
+        return box
+    }
+
+    /// 给按钮配图标和统一字号（原生 SF Symbols，深色浅色都跟系统走）
+    private func applyGlyphs() {
+        func glyph(_ button: NSButton, _ symbol: String) {
+            button.image = NSImage(systemSymbolName: symbol, accessibilityDescription: nil)
+            button.imagePosition = .imageLeading
+            button.font = NSFont.systemFont(ofSize: 12)
+        }
+        glyph(refreshButton, "arrow.clockwise")
+        glyph(mirrorButton, "play.rectangle")
+        glyph(castButton, "rectangle.on.rectangle")
+        glyph(screenRecButton, "record.circle")
+        glyph(pipButton, "pip")
+        glyph(wirelessButton, "wifi")
+        glyph(airplayButton, "airplayvideo")
+        glyph(secondButton, "square.on.square")
+        glyph(updateButton, "arrow.triangle.2.circlepath")
+        glyph(recordButton, "record.circle.fill")
+        glyph(snapshotButton, "camera")
+        glyph(pauseButton, "pause.circle")
+        glyph(rotateButton, "rotate.right")
+        glyph(libraryButton, "list.bullet.rectangle")
+        glyph(dirButton, "folder.badge.gearshape")
+        glyph(folderButton, "folder")
+        glyph(pipPlaceButton, "hand.draw")
+
+        for popup in [devicePopup, zoomPopup, castScreenPopup, codecPopup, pipCornerPopup] {
+            popup.font = NSFont.systemFont(ofSize: 12)
+        }
+        for check in [audioCheck, micCheck, monitorCheck, enhanceCheck, autoConvertCheck] {
+            check.font = NSFont.systemFont(ofSize: 12)
+        }
+        for label in [pipSizeLabel, levelLabel] {
+            label.font = NSFont.monospacedDigitSystemFont(ofSize: 10, weight: .regular)
+            label.textColor = .secondaryLabelColor
+        }
+        volumeLabel.font = NSFont.systemFont(ofSize: 11)
+        volumeLabel.textColor = .secondaryLabelColor
+        logLabel.font = NSFont.systemFont(ofSize: 11)
+        logLabel.textColor = .secondaryLabelColor
+        infoLabel.font = NSFont.monospacedDigitSystemFont(ofSize: 11, weight: .regular)
+        infoLabel.textColor = .secondaryLabelColor
     }
 
     func log(_ message: String) {
@@ -2903,8 +3017,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         self.controller = controller
 
         let visible = NSScreen.main?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
-        let w = min(1120, max(820, visible.width - 80))
-        let h = min(780, max(540, visible.height - 80))
+        let w = min(1360, max(1180, visible.width - 80))
+        let h = min(920, max(760, visible.height - 80))
         let window = NSWindow(
             contentRect: NSRect(x: 0, y: 0, width: w, height: h),
             styleMask: [.titled, .closable, .miniaturizable, .resizable],
@@ -2913,7 +3027,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         )
         window.title = "ScreenLink \(UpdateChecker.currentVersion) — 有线投屏 / 无损级录屏"
         window.contentView = controller.rootView
-        window.minSize = NSSize(width: 780, height: 470)
+        window.minSize = NSSize(width: 1120, height: 680)
         window.center()
         window.makeKeyAndOrderFront(nil)
         self.window = window

@@ -650,3 +650,34 @@ final class SecondMirrorWindow: NSObject, AVCaptureVideoDataOutputSampleBufferDe
         window.orderOut(nil)
     }
 }
+
+/// 卡片容器：圆角 + 细描边 + 半透明底色，深浅色外观自动切换
+final class CardView: NSView {
+    var cornerRadius: CGFloat = 10 {
+        didSet { needsLayout = true }
+    }
+
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        wantsLayer = true
+    }
+
+    required init?(coder: NSCoder) {
+        super.init(coder: coder)
+        wantsLayer = true
+    }
+
+    override var wantsUpdateLayer: Bool { true }
+
+    override func updateLayer() {
+        guard let layer else { return }
+        let isDark = effectiveAppearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua
+        layer.cornerRadius = cornerRadius
+        layer.cornerCurve = .continuous
+        layer.borderWidth = 1
+        layer.borderColor = (isDark ? NSColor.white.withAlphaComponent(0.10)
+                                    : NSColor.black.withAlphaComponent(0.08)).cgColor
+        layer.backgroundColor = (isDark ? NSColor.white.withAlphaComponent(0.045)
+                                        : NSColor.white.withAlphaComponent(0.75)).cgColor
+    }
+}

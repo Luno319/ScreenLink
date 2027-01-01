@@ -34,6 +34,11 @@ swiftc \
 
 pack
 
+# 默认就用本机固定证书签名：同一身份重编不会重置「屏幕录制 / 摄像头」授权
+if [ -z "${SIGN_ID:-}" ] && security find-identity -v -p codesigning 2>/dev/null | grep -q "ScreenLink Local Signing"; then
+  SIGN_ID="ScreenLink Local Signing"
+fi
+
 if [ -n "${SIGN_ID:-}" ]; then
   echo "==> 签名（${SIGN_ID}）"
   codesign --force --sign "$SIGN_ID" --timestamp=none "$APP" &
