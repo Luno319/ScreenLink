@@ -508,6 +508,41 @@ final class Recorder {
 
 // MARK: - 画面视图
 
+// MARK: - 麦克风反听模式
+
+/// 麦克风声音的两种去向：在 Mac 上放出来（监听）、录进第 2 条音轨（输出）
+enum MicFeedback: Int, CaseIterable {
+    case none = 0           // 不反听：麦克风完全不工作
+    case listenOnly = 1     // 仅监听：只听，不录
+    case outputOnly = 2     // 仅输出：只录，不听
+    case listenAndOutput = 3 // 监听并输出：既听也录
+
+    /// 要不要打开麦克风输入（除了「不反听」都要）
+    var needsMic: Bool { self != .none }
+    /// 要不要写进录制文件的第 2 条音轨
+    var records: Bool { self == .outputOnly || self == .listenAndOutput }
+    /// 要不要从 Mac 的输出设备放出来
+    var plays: Bool { self == .listenOnly || self == .listenAndOutput }
+
+    var title: String {
+        switch self {
+        case .none: return "不反听"
+        case .listenOnly: return "仅监听"
+        case .outputOnly: return "仅输出"
+        case .listenAndOutput: return "监听并输出"
+        }
+    }
+
+    var detail: String {
+        switch self {
+        case .none: return "麦克风不工作，只录设备原声"
+        case .listenOnly: return "只有你能听到，不进录制文件"
+        case .outputOnly: return "只录进第 2 条音轨，Mac 上不出声"
+        case .listenAndOutput: return "你听得到，同时录进第 2 条音轨"
+        }
+    }
+}
+
 // MARK: - 声音实时播放（iPad 把音频路由交给 USB 后自己不出声，这里补上"从 Mac 出声"）
 
 /// 用 AVSampleBufferAudioRenderer 直接播采集到的 CMSampleBuffer：
@@ -1065,7 +1100,9 @@ final class MirrorController: NSObject, AVCaptureVideoDataOutputSampleBufferDele
     private let codecPopup = NSPopUpButton(frame: .zero, pullsDown: false)
     private let audioCheck = NSButton(checkboxWithTitle: "同时录 iPad 声音", target: nil, action: nil)
     private let monitorCheck = NSButton(checkboxWithTitle: "在 Mac 上播放 iPad 声音", target: nil, action: nil)
-    private let micCheck = NSButton(checkboxWithTitle: "加录麦克风（双音轨）", target: nil, action: nil)
+    private let micFeedbackLabel = NSTextField(labelWithString: "麦克风反听")
+    private let micFeedback = NSSegmentedControl(labels: ["不反听", "仅监听", "仅输出", "监听并输出"],
+                                                 trackingMode: .selectOne, target: nil, action: nil)
     private let micPopup = NSPopUpButton(frame: .zero, pullsDown: false)
     private let enhanceCheck = NSButton(checkboxWithTitle: "锐化放大", target: nil, action: nil)
     private let autoConvertCheck = NSButton(checkboxWithTitle: "录完询问是否转 H.264", target: nil, action: nil)
@@ -1122,6 +1159,10 @@ final class MirrorController: NSObject, AVCaptureVideoDataOutputSampleBufferDele
     private var micOutput: AVCaptureAudioDataOutput?
     private var micChannels = 1
     private let audioMonitor = AudioMonitor()
+    /// 麦克风反听的播放器：和设备原声分开一套，两路互不抢时间基
+    private let micMonitor = AudioMonitor()
+    /// 采集线程要读的模式（UI 控件状态只在主线程改，这里存一份给音频回调读）
+    private var micFeedbackValue: MicFeedback = .none
     private var audioMonitorWarned = false
     private var devices: [AVCaptureDevice] = []
     // 无线：本机「隔空播放接收器」窗口（iPad 投屏到这台 Mac 时系统开的那个窗口）
@@ -1278,9 +1319,21 @@ final class MirrorController: NSObject, AVCaptureVideoDataOutputSampleBufferDele
 
         audioCheck.state = .on
         monitorCheck.state = .on
-        micCheck.state = .off
-        micCheck.target = self
-        micCheck.action = #selector(micToggleChanged(_:))
+        // 麦克风反听：四选一（不反听 / 仅监听 / 仅输出 / 监听并输出）
+        micFeedbackLabel.font = NSFont.systemFont(ofSize: 11)
+        micFeedbackLabel.textColor = .secondaryLabelColor
+        micFeedback.font = NSFont.systemFont(ofSize: 12)
+        micFeedback.segmentStyle = .rounded
+        for (i, mode) in MicFeedback.allCases.enumerated() {
+            micFeedback.setWidth(i == 3 ? 92 : 66, forSegment: i)
+            micFeedback.setToolTip("\(mode.title)：\(mode.detail)", forSegment: i)
+            micFeedback.setEnabled(true, forSegment: i)
+        }
+        let savedFeedback = MicFeedback(rawValue: UserDefaults.standard.object(forKey: "micFeedback") as? Int ?? 0) ?? .none
+        micFeedback.selectedSegment = savedFeedback.rawValue
+        micFeedbackValue = savedFeedback
+        micFeedback.target = self
+        micFeedback.action = #selector(micFeedbackChanged(_:))
         micPopup.target = self
         micPopup.action = #selector(micDeviceChanged(_:))
         refreshMicPopup()
@@ -1312,6 +1365,7 @@ final class MirrorController: NSObject, AVCaptureVideoDataOutputSampleBufferDele
         let savedVolume = UserDefaults.standard.object(forKey: "monitorVolume") as? Double ?? 1.0
         volumeSlider.doubleValue = min(max(savedVolume, 0), 1)
         audioMonitor.volume = Float(volumeSlider.doubleValue)
+        micMonitor.volume = Float(volumeSlider.doubleValue)
 
         levelBar.style = .bar
         levelBar.isIndeterminate = false
@@ -1413,13 +1467,22 @@ final class MirrorController: NSObject, AVCaptureVideoDataOutputSampleBufferDele
         let wholeScreenCard = makeCard("整屏录制", [screenRecButton, pipButton])
 
         let recordCard = makeCard("录制", [recordButton, codecPopup, snapshotButton, pauseButton])
-        let micRow = NSStackView(views: [micCheck, micPopup])
+        // 音频卡分两行：上行是「麦克风反听四选一 + 选麦克风」，下行是其余勾选
+        let micRow = NSStackView(views: [micFeedbackLabel, micFeedback, micPopup])
         micRow.orientation = .horizontal
         micRow.spacing = 6
         micRow.alignment = .centerY
         micPopup.translatesAutoresizingMaskIntoConstraints = false
-        micPopup.widthAnchor.constraint(equalToConstant: 180).isActive = true
-        let audioCard = makeCard("音频", [audioCheck, micRow, monitorCheck, enhanceCheck, autoConvertCheck])
+        micPopup.widthAnchor.constraint(equalToConstant: 190).isActive = true
+        let audioChecksRow = NSStackView(views: [audioCheck, monitorCheck, enhanceCheck, autoConvertCheck])
+        audioChecksRow.orientation = .horizontal
+        audioChecksRow.spacing = 8
+        audioChecksRow.alignment = .centerY
+        let audioCol = NSStackView(views: [micRow, audioChecksRow])
+        audioCol.orientation = .vertical
+        audioCol.spacing = 6
+        audioCol.alignment = .leading
+        let audioCard = makeCard("音频", [audioCol])
         let volumeCard = makeCard("音量 · 电平", [volumeLabel, volumeSlider, levelBar, levelLabel])
 
         let pipCard = makeCard("画中画", [pipCornerPopup, pipPlaceButton, pipSizeSlider, pipSizeLabel])
@@ -1564,7 +1627,7 @@ final class MirrorController: NSObject, AVCaptureVideoDataOutputSampleBufferDele
         for popup in [devicePopup, zoomPopup, castScreenPopup, codecPopup, pipCornerPopup, micPopup] {
             popup.font = NSFont.systemFont(ofSize: 12)
         }
-        for check in [audioCheck, micCheck, monitorCheck, enhanceCheck, autoConvertCheck] {
+        for check in [audioCheck, monitorCheck, enhanceCheck, autoConvertCheck] {
             check.font = NSFont.systemFont(ofSize: 12)
         }
         for label in [pipSizeLabel, levelLabel] {
@@ -1808,7 +1871,7 @@ final class MirrorController: NSObject, AVCaptureVideoDataOutputSampleBufferDele
         }
         UserDefaults.standard.set((micPopup.item(at: picked)?.representedObject as? String) ?? "",
                                   forKey: "micDeviceID")
-        micPopup.isEnabled = micCheck.state == .on && !list.isEmpty
+        micPopup.isEnabled = micFeedbackValue.needsMic && !list.isEmpty
     }
 
     @objc private func micDeviceChanged(_ sender: Any?) {
@@ -1825,12 +1888,24 @@ final class MirrorController: NSObject, AVCaptureVideoDataOutputSampleBufferDele
         }
     }
 
-    @objc private func micToggleChanged(_ sender: Any?) {
-        micPopup.isEnabled = micCheck.state == .on
-        if micCheck.state == .on {
-            log("已勾选加录麦克风（第 2 条音轨）：\(micPopup.titleOfSelectedItem ?? "自动")；开始镜像后生效。")
-        } else {
-            log("已取消麦克风音轨，只录设备原声。")
+    @objc private func micFeedbackChanged(_ sender: Any?) {
+        let mode = MicFeedback(rawValue: max(0, micFeedback.selectedSegment)) ?? .none
+        micFeedbackValue = mode
+        UserDefaults.standard.set(mode.rawValue, forKey: "micFeedback")
+        micPopup.isEnabled = mode.needsMic
+        if !mode.plays { micMonitor.stop() }
+        switch mode {
+        case .none:
+            log("麦克风反听：不反听 —— 麦克风不工作，只录设备原声。")
+        case .listenOnly:
+            log("麦克风反听：仅监听 —— 只有你在 Mac 上听得到，不进录制文件。建议戴耳机，外放会啸叫。")
+        case .outputOnly:
+            log("麦克风反听：仅输出 —— 只录进第 2 条音轨，Mac 上不播放。")
+        case .listenAndOutput:
+            log("麦克风反听：监听并输出 —— Mac 上听得到，同时录进第 2 条音轨。建议戴耳机，外放会啸叫。")
+        }
+        if session != nil {
+            log("麦克风输入是在「开始镜像」时挂上去的，重开一次镜像才会按新模式走。")
         }
     }
 
@@ -2135,8 +2210,9 @@ final class MirrorController: NSObject, AVCaptureVideoDataOutputSampleBufferDele
             }
 
             // 麦克风另开一条音频输入 → 独立音轨（讲课时后期能单独调人声）
+            // 「仅监听」模式下麦克风也要接进来（只是不写进文件），所以判断看 needsMic
             var micOut: AVCaptureAudioDataOutput?
-            if micCheck.state == .on {
+            if micFeedbackValue.needsMic {
                 let chosenMic = MirrorController.micDevice(for: UserDefaults.standard.string(forKey: "micDeviceID"))
                 if let mic = chosenMic,
                    let micInput = try? AVCaptureDeviceInput(device: mic),
@@ -2202,6 +2278,7 @@ final class MirrorController: NSObject, AVCaptureVideoDataOutputSampleBufferDele
         guard let s = session else { return }
         if s.isRunning { s.stopRunning() }
         audioMonitor.stop()
+        micMonitor.stop()
         audioMonitorWarned = false
         session = nil
         videoOutput = nil
@@ -2244,9 +2321,32 @@ final class MirrorController: NSObject, AVCaptureVideoDataOutputSampleBufferDele
         }
     }
 
-    /// 麦克风：只进录制（第 2 条音轨），不往扬声器回放，否则会啸叫
+    /// 麦克风：去向由「麦克风反听」四选一决定 —— 录进第 2 条音轨（输出）/ 从 Mac 放出来（监听）
     private func handleMic(_ sampleBuffer: CMSampleBuffer) {
-        recorder?.appendAudio(sampleBuffer, track: 1)
+        let mode = micFeedbackValue
+        guard mode.needsMic else {
+            micMonitor.stop()
+            return
+        }
+        if mode.records {
+            recorder?.appendAudio(sampleBuffer, track: 1)
+        }
+        guard mode.plays else {
+            micMonitor.stop()
+            return
+        }
+        if !micMonitor.isReady && !micMonitor.hasFailed {
+            micMonitor.start()
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
+                if let e = self.micMonitor.lastError {
+                    self.log("麦克风监听启动失败：\(e)")
+                } else {
+                    self.log("麦克风监听已开：声音从 Mac 输出设备放出来，戴耳机听，外放会啸叫")
+                }
+            }
+        }
+        micMonitor.enqueue(sampleBuffer)
     }
 
     /// 设备原声：录制第 1 条音轨 + Mac 实时播放 + 画中画录制
@@ -2412,9 +2512,9 @@ final class MirrorController: NSObject, AVCaptureVideoDataOutputSampleBufferDele
             NSSound.beep()
             return
         }
-        let micOn = micCheck.state == .on && micOutput != nil
-        if micCheck.state == .on && micOutput == nil {
-            log("这次会话没接上麦克风（需要在「开始镜像」之前勾选），本次只录 \(deviceNoun) 原声。")
+        let micOn = micFeedbackValue.records && micOutput != nil
+        if micFeedbackValue.records && micOutput == nil {
+            log("这次会话没接上麦克风（需要在「开始镜像」之前把「麦克风反听」设成会用到麦克风的模式），本次只录 \(deviceNoun) 原声。")
         }
         let fps = max(24, measuredFPS > 1 ? measuredFPS : 30)
         let size = pixelSize
@@ -2626,6 +2726,7 @@ final class MirrorController: NSObject, AVCaptureVideoDataOutputSampleBufferDele
     @objc private func volumeChanged(_ sender: Any?) {
         let v = volumeSlider.doubleValue
         audioMonitor.volume = Float(v)
+        micMonitor.volume = Float(v)   // 麦克风监听跟同一个滑杆走，滑到头也不会超过 100%
         UserDefaults.standard.set(v, forKey: "monitorVolume")
         volumeLabel.stringValue = v >= 0.999 ? "音量 100%" : String(format: "音量 %.0f%%", v * 100)
     }
@@ -3413,6 +3514,52 @@ if CommandLine.arguments.contains("--miclist") {
     exit(0)
 }
 
+if CommandLine.arguments.contains("--micfeedbacktest") {
+    let raw = Array(CommandLine.arguments.drop(while: { $0 != "--micfeedbacktest" }).dropFirst()).first
+    let secs = max(1, Int(raw ?? "3") ?? 3)
+    print("=== 麦克风反听链路测试（\(secs) 秒，测试期间静音不外放）===")
+    print("麦克风授权状态：\(AVCaptureDevice.authorizationStatus(for: .audio).rawValue)（3 = 已授权）")
+    let wantID = UserDefaults.standard.string(forKey: "micDeviceID") ?? ""
+    guard let mic = MirrorController.micDevice(for: wantID) ?? MirrorController.builtInMicrophone() else {
+        print("没找到可用麦克风")
+        exit(2)
+    }
+    print("麦克风：\(mic.localizedName)（\(MirrorController.channelCount(of: mic)) 声道）")
+    let tapper = MicFeedbackTapper()
+    let session = AVCaptureSession()
+    session.beginConfiguration()
+    do {
+        let input = try AVCaptureDeviceInput(device: mic)
+        guard session.canAddInput(input) else { print("加不进麦克风输入"); exit(2) }
+        session.addInput(input)
+        let out = AVCaptureAudioDataOutput()
+        out.audioSettings = [
+            AVFormatIDKey: kAudioFormatLinearPCM,
+            AVSampleRateKey: 48000.0,
+            AVNumberOfChannelsKey: MirrorController.channelCount(of: mic),
+            AVLinearPCMBitDepthKey: 32,
+            AVLinearPCMIsFloatKey: true,
+            AVLinearPCMIsBigEndianKey: false,
+            AVLinearPCMIsNonInterleaved: false
+        ]
+        out.setSampleBufferDelegate(tapper, queue: tapper.queue)
+        guard session.canAddOutput(out) else { print("加不进音频输出"); exit(2) }
+        session.addOutput(out)
+    } catch {
+        print("接麦克风失败：\(error.localizedDescription)")
+        exit(2)
+    }
+    session.commitConfiguration()
+    session.startRunning()
+    RunLoop.current.run(until: Date().addingTimeInterval(Double(secs)))
+    tapper.monitor.stop()
+    session.stopRunning()
+    print("送进反听播放器：\(tapper.monitor.playedBuffers) 帧，跟不上丢掉 \(tapper.monitor.droppedBuffers) 帧")
+    if let e = tapper.monitor.lastError { print("播放器错误：\(e)") }
+    print(tapper.monitor.playedBuffers > 0 ? "结果：麦克风 → 反听播放器链路通 ✓" : "结果：一帧都没送出去 ✗")
+    exit(tapper.monitor.playedBuffers > 0 ? 0 : 3)
+}
+
 if CommandLine.arguments.contains("--mergetest") {
     let args = Array(CommandLine.arguments.drop(while: { $0 != "--mergetest" }).dropFirst())
     let urls = args.map { URL(fileURLWithPath: $0) }
@@ -3771,3 +3918,21 @@ let application = NSApplication.shared
 application.setActivationPolicy(.regular)
 application.delegate = appDelegate
 application.run()
+
+// MARK: - 麦克风反听链路测试用的取样器（--micfeedbacktest）
+
+final class MicFeedbackTapper: NSObject, AVCaptureAudioDataOutputSampleBufferDelegate {
+    let monitor = AudioMonitor()
+    let queue = DispatchQueue(label: "screenlink.micfeedbacktest")
+    private var started = false
+
+    func captureOutput(_ output: AVCaptureOutput, didOutput sampleBuffer: CMSampleBuffer,
+                       from connection: AVCaptureConnection) {
+        if !started {
+            started = true
+            monitor.volume = 0   // 测试不许真的出声，只验证链路
+            monitor.start()
+        }
+        monitor.enqueue(sampleBuffer)
+    }
+}
