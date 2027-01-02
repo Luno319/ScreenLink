@@ -1066,6 +1066,7 @@ final class MirrorController: NSObject, AVCaptureVideoDataOutputSampleBufferDele
     private let audioCheck = NSButton(checkboxWithTitle: "同时录 iPad 声音", target: nil, action: nil)
     private let monitorCheck = NSButton(checkboxWithTitle: "在 Mac 上播放 iPad 声音", target: nil, action: nil)
     private let micCheck = NSButton(checkboxWithTitle: "加录麦克风（双音轨）", target: nil, action: nil)
+    private let micPopup = NSPopUpButton(frame: .zero, pullsDown: false)
     private let enhanceCheck = NSButton(checkboxWithTitle: "锐化放大", target: nil, action: nil)
     private let autoConvertCheck = NSButton(checkboxWithTitle: "录完询问是否转 H.264", target: nil, action: nil)
     private let snapshotButton = NSButton(title: "截图", target: nil, action: nil)
@@ -1278,6 +1279,11 @@ final class MirrorController: NSObject, AVCaptureVideoDataOutputSampleBufferDele
         audioCheck.state = .on
         monitorCheck.state = .on
         micCheck.state = .off
+        micCheck.target = self
+        micCheck.action = #selector(micToggleChanged(_:))
+        micPopup.target = self
+        micPopup.action = #selector(micDeviceChanged(_:))
+        refreshMicPopup()
         enhanceCheck.state = .off
         autoConvertCheck.state = .on
         monitorCheck.target = self
@@ -1407,7 +1413,13 @@ final class MirrorController: NSObject, AVCaptureVideoDataOutputSampleBufferDele
         let wholeScreenCard = makeCard("整屏录制", [screenRecButton, pipButton])
 
         let recordCard = makeCard("录制", [recordButton, codecPopup, snapshotButton, pauseButton])
-        let audioCard = makeCard("音频", [audioCheck, micCheck, monitorCheck, enhanceCheck, autoConvertCheck])
+        let micRow = NSStackView(views: [micCheck, micPopup])
+        micRow.orientation = .horizontal
+        micRow.spacing = 6
+        micRow.alignment = .centerY
+        micPopup.translatesAutoresizingMaskIntoConstraints = false
+        micPopup.widthAnchor.constraint(equalToConstant: 180).isActive = true
+        let audioCard = makeCard("音频", [audioCheck, micRow, monitorCheck, enhanceCheck, autoConvertCheck])
         let volumeCard = makeCard("音量 · 电平", [volumeLabel, volumeSlider, levelBar, levelLabel])
 
         let pipCard = makeCard("画中画", [pipCornerPopup, pipPlaceButton, pipSizeSlider, pipSizeLabel])
@@ -1549,7 +1561,7 @@ final class MirrorController: NSObject, AVCaptureVideoDataOutputSampleBufferDele
         glyph(folderButton, "folder")
         glyph(pipPlaceButton, "hand.draw")
 
-        for popup in [devicePopup, zoomPopup, castScreenPopup, codecPopup, pipCornerPopup] {
+        for popup in [devicePopup, zoomPopup, castScreenPopup, codecPopup, pipCornerPopup, micPopup] {
             popup.font = NSFont.systemFont(ofSize: 12)
         }
         for check in [audioCheck, micCheck, monitorCheck, enhanceCheck, autoConvertCheck] {
@@ -1686,7 +1698,7 @@ final class MirrorController: NSObject, AVCaptureVideoDataOutputSampleBufferDele
         return all.filter { $0.deviceType != .builtInWideAngleCamera }.sorted { $0.localizedName < $1.localizedName }
     }
 
-    private static func externalAudioDevice() -> AVCaptureDevice? {
+    static func externalAudioDevice() -> AVCaptureDevice? {
         var types: [AVCaptureDevice.DeviceType] = []
         if #available(macOS 14.0, *) {
             types = [.external]
@@ -1710,6 +1722,38 @@ final class MirrorController: NSObject, AVCaptureVideoDataOutputSampleBufferDele
         return AVCaptureDevice.default(for: .audio)
     }
 
+    /// 所有可用的音频输入设备（内置麦克风 + USB 麦克风 + 声卡 / 虚拟设备），按名字排序
+    static func audioInputDevices() -> [AVCaptureDevice] {
+        var types: [AVCaptureDevice.DeviceType] = []
+        if #available(macOS 14.0, *) {
+            types = [.microphone, .external]
+        } else {
+            types = [.builtInMicrophone, .externalUnknown]
+        }
+        var seen = Set<String>()
+        var out: [AVCaptureDevice] = []
+        let found = AVCaptureDevice.DiscoverySession(deviceTypes: types,
+                                                    mediaType: .audio,
+                                                    position: .unspecified).devices
+        for d in found where d.isConnected {
+            if seen.insert(d.uniqueID).inserted { out.append(d) }
+        }
+        if let d = AVCaptureDevice.default(for: .audio), seen.insert(d.uniqueID).inserted {
+            out.append(d)
+        }
+        return out.sorted { $0.localizedName.localizedStandardCompare($1.localizedName) == .orderedAscending }
+    }
+
+    /// 按用户选中的 uniqueID 取麦克风；id 为空 / 设备已拔掉就退回内置麦克风
+    static func micDevice(for id: String?) -> AVCaptureDevice? {
+        let target = (id ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        if !target.isEmpty,
+           let picked = audioInputDevices().first(where: { $0.uniqueID == target }) {
+            return picked
+        }
+        return builtInMicrophone()
+    }
+
     /// 设备原生声道数（麦克风常见是 1 声道，按真实值建音轨才不会写失败）
     static func channelCount(of device: AVCaptureDevice) -> Int {
         for f in device.formats {
@@ -1730,10 +1774,65 @@ final class MirrorController: NSObject, AVCaptureVideoDataOutputSampleBufferDele
     @objc private func deviceListChanged(_ note: Notification) {
         DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) { [weak self] in
             self?.refreshDevices()
+            self?.refreshMicPopup()
         }
     }
 
     @objc private func refreshTapped(_ sender: Any?) { refreshDevices() }
+
+    // MARK: 麦克风选择
+
+    /// 把所有可用的音频输入设备填进下拉框（第一项是「自动」＝内置麦克风）
+    func refreshMicPopup() {
+        let saved = UserDefaults.standard.string(forKey: "micDeviceID") ?? ""
+        micPopup.removeAllItems()
+        micPopup.addItem(withTitle: "自动（内置麦克风）")
+        micPopup.item(at: 0)?.representedObject = ""
+        let list = MirrorController.audioInputDevices()
+        for d in list {
+            let ch = MirrorController.channelCount(of: d)
+            micPopup.addItem(withTitle: ch > 1 ? "\(d.localizedName)（\(ch) 声道）" : d.localizedName)
+            micPopup.item(at: micPopup.numberOfItems - 1)?.representedObject = d.uniqueID
+        }
+        var picked = 0
+        if !saved.isEmpty {
+            for i in 0..<micPopup.numberOfItems
+            where (micPopup.item(at: i)?.representedObject as? String) == saved {
+                picked = i
+                break
+            }
+        }
+        micPopup.selectItem(at: picked)
+        if picked == 0, !saved.isEmpty {
+            log("上次选的麦克风（\(saved)）现在不在了，先按内置麦克风走，插上后点「刷新设备」。")
+        }
+        UserDefaults.standard.set((micPopup.item(at: picked)?.representedObject as? String) ?? "",
+                                  forKey: "micDeviceID")
+        micPopup.isEnabled = micCheck.state == .on && !list.isEmpty
+    }
+
+    @objc private func micDeviceChanged(_ sender: Any?) {
+        let id = (micPopup.selectedItem?.representedObject as? String) ?? ""
+        UserDefaults.standard.set(id, forKey: "micDeviceID")
+        let name = micPopup.titleOfSelectedItem ?? "自动（内置麦克风）"
+        if id.isEmpty {
+            log("麦克风源：自动（内置麦克风）。")
+        } else {
+            log("麦克风源：\(name)。")
+        }
+        if session != nil {
+            log("当前这次镜像还在用上次选的设备，重开一次「开始镜像」就会切到新的麦克风。")
+        }
+    }
+
+    @objc private func micToggleChanged(_ sender: Any?) {
+        micPopup.isEnabled = micCheck.state == .on
+        if micCheck.state == .on {
+            log("已勾选加录麦克风（第 2 条音轨）：\(micPopup.titleOfSelectedItem ?? "自动")；开始镜像后生效。")
+        } else {
+            log("已取消麦克风音轨，只录设备原声。")
+        }
+    }
 
     func refreshDevices() {
         let found = MirrorController.externalVideoDevices()
@@ -2038,12 +2137,14 @@ final class MirrorController: NSObject, AVCaptureVideoDataOutputSampleBufferDele
             // 麦克风另开一条音频输入 → 独立音轨（讲课时后期能单独调人声）
             var micOut: AVCaptureAudioDataOutput?
             if micCheck.state == .on {
-                if let mic = MirrorController.builtInMicrophone(),
+                let chosenMic = MirrorController.micDevice(for: UserDefaults.standard.string(forKey: "micDeviceID"))
+                if let mic = chosenMic,
                    let micInput = try? AVCaptureDeviceInput(device: mic),
                    newSession.canAddInput(micInput) {
                     newSession.addInput(micInput)
                     let mch = MirrorController.channelCount(of: mic)
                     micChannels = mch
+                    log("麦克风音轨来源：\(mic.localizedName)（\(mch) 声道）")
                     let mout = AVCaptureAudioDataOutput()
                     mout.audioSettings = [
                         AVFormatIDKey: kAudioFormatLinearPCM,
@@ -3257,6 +3358,38 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 }
 
 // MARK: - 入口
+
+if CommandLine.arguments.contains("--miclist") {
+    var types: [AVCaptureDevice.DeviceType] = [.microphone, .external]
+    if #available(macOS 14.0, *) { types = [.microphone, .external] }
+    let disc = AVCaptureDevice.DiscoverySession(deviceTypes: types, mediaType: .audio, position: .unspecified)
+    print("=== 音频输入设备（共 \(disc.devices.count) 个）===")
+    for d in disc.devices {
+        print("· \(d.localizedName)")
+        print("  uniqueID: \(d.uniqueID)")
+        print("  type: \(d.deviceType.rawValue) · modelID: \(d.modelID) · manufacturer: \(d.manufacturer)")
+        print("  声道: \(MirrorController.channelCount(of: d)) · 连接: \(d.isConnected)")
+    }
+    print("=== default(for: .audio) ===")
+    if let d = AVCaptureDevice.default(for: .audio) {
+        print("· \(d.localizedName) · \(d.deviceType.rawValue) · uniqueID \(d.uniqueID)")
+    } else {
+        print("（无）")
+    }
+    print("=== builtInMicrophone() ===")
+    if let d = MirrorController.builtInMicrophone() {
+        print("· \(d.localizedName) · \(d.deviceType.rawValue) · uniqueID \(d.uniqueID)")
+    } else {
+        print("（无）")
+    }
+    print("=== externalAudioDevice()（iPad 原声那路）===")
+    if let d = MirrorController.externalAudioDevice() {
+        print("· \(d.localizedName) · \(d.deviceType.rawValue) · uniqueID \(d.uniqueID)")
+    } else {
+        print("（无）")
+    }
+    exit(0)
+}
 
 if CommandLine.arguments.contains("--mergetest") {
     let args = Array(CommandLine.arguments.drop(while: { $0 != "--mergetest" }).dropFirst())
