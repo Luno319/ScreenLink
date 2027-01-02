@@ -1,5 +1,5 @@
 #!/bin/bash
-# 重新编译 ScreenLink.app（改完 swift 源码后跑一次即可）
+# 重新编译 LunoScreenLink.app（改完 swift 源码后跑一次即可）
 #
 # 签名说明：
 #   默认自签名（codesign -s -），零依赖。
@@ -10,7 +10,7 @@
 set -euo pipefail
 cd "$(dirname "$0")"
 
-APP="ScreenLink.app"
+APP="LunoScreenLink.app"
 BIN="/tmp/screenlink-build.bin"
 SDK="$(xcrun --show-sdk-path)"
 
@@ -19,8 +19,8 @@ pack() { # 用现成的二进制重新装成 .app
   mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
   cp Info.plist "$APP/Contents/Info.plist"
   [ -f AppIcon.icns ] && cp AppIcon.icns "$APP/Contents/Resources/AppIcon.icns"
-  cp "$BIN" "$APP/Contents/MacOS/ScreenLink"
-  chmod +x "$APP/Contents/MacOS/ScreenLink"
+  cp "$BIN" "$APP/Contents/MacOS/LunoScreenLink"
+  chmod +x "$APP/Contents/MacOS/LunoScreenLink"
 }
 
 echo "==> 编译中 (SDK: ${SDK})"
@@ -34,31 +34,29 @@ swiftc \
 
 pack
 
-# 默认就用本机固定证书签名：同一身份重编不会重置「屏幕录制 / 摄像头」授权
-if [ -z "${SIGN_ID:-}" ] && security find-identity -v -p codesigning 2>/dev/null | grep -q "ScreenLink Local Signing"; then
-  SIGN_ID="ScreenLink Local Signing"
-fi
+# 签名：优先用本机固定证书，保证「同一身份重编不会重置屏幕录制 / 摄像头授权」。
+# 证书放在专用钥匙串 LunoSigning.keychain-db 里（密码 slsign），
+# 签名期间临时把该钥匙串排到搜索列表首位，避免 codesign 去 login 钥匙串取私钥而弹密码框。
+KC="$HOME/Library/Keychains/LunoSigning.keychain-db"
+SIGN_ID="${SIGN_ID:-ScreenLink Local Signing}"
 
-if [ -n "${SIGN_ID:-}" ]; then
-  echo "==> 签名（${SIGN_ID}）"
-  codesign --force --sign "$SIGN_ID" --timestamp=none "$APP" &
-  SIGN_PID=$!
-  WAITED=0
-  while kill -0 "$SIGN_PID" 2>/dev/null && [ "$WAITED" -lt 45 ]; do
-    sleep 1
-    WAITED=$((WAITED + 1))
-  done
-  if kill -0 "$SIGN_PID" 2>/dev/null; then
-    echo "==> 钥匙串在等密码（超过 45 秒），改用自签名"
-    kill -9 "$SIGN_PID" 2>/dev/null || true
+sign_with_identity() {
+  security unlock-keychain -p slsign "$KC" >/dev/null 2>&1 || true
+  OLD_LIST=$(security list-keychains -d user | tr -d '"' | xargs)
+  security list-keychains -d user -s "$KC" /Library/Keychains/System.keychain
+  codesign --force --sign "$SIGN_ID" --timestamp=none "$APP" 2>/dev/null
+  RC=$?
+  # shellcheck disable=SC2086
+  security list-keychains -d user -s $OLD_LIST /Library/Keychains/System.keychain
+  return $RC
+}
+
+if [ -f "$KC" ] && security find-identity -v -p codesigning "$KC" 2>/dev/null | grep -q "$SIGN_ID"; then
+  echo "==> 签名（$SIGN_ID · 固定证书）"
+  if ! sign_with_identity; then
+    echo "==> 固定身份签名失败，改用自签名"
     pack
     codesign --force --sign - --timestamp=none "$APP"
-  else
-    if ! wait "$SIGN_PID"; then
-      echo "==> 固定身份签名失败，改用自签名"
-      pack
-      codesign --force --sign - --timestamp=none "$APP"
-    fi
   fi
 else
   echo "==> 签名（自签名）"

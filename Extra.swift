@@ -54,7 +54,7 @@ final class HotKeyCenter {
 
 enum UpdateChecker {
     static let owner = "Luno319"
-    static let repo = "ScreenLink"
+    static let repo = "ScreenLink" // GitHub 仓库名暂时不改，避免更新检查失效
 
     static var currentVersion: String {
         (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "0"
@@ -71,7 +71,7 @@ enum UpdateChecker {
         guard let url = URL(string: urlStr) else { completion(nil, "地址不合法"); return }
         var req = URLRequest(url: url)
         req.timeoutInterval = 12
-        req.setValue("ScreenLink/\(currentVersion)", forHTTPHeaderField: "User-Agent")
+        req.setValue("LunoScreenLink/\(currentVersion)", forHTTPHeaderField: "User-Agent")
         URLSession.shared.dataTask(with: req) { data, _, error in
             let reply: (Result?, String?) -> Void = { r, e in
                 DispatchQueue.main.async { completion(r, e) }
@@ -517,7 +517,7 @@ final class SecondMirrorWindow: NSObject, AVCaptureVideoDataOutputSampleBufferDe
         window = NSWindow(contentRect: rect, styleMask: [.titled, .closable, .miniaturizable, .resizable],
                           backing: .buffered, defer: false)
         super.init()
-        window.title = "ScreenLink — 第二台 \(device.localizedName)"
+        window.title = "LunoScreenLink — 第二台 \(device.localizedName)"
         buildUI()
         start()
     }

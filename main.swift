@@ -1,5 +1,5 @@
 //
-//  ScreenLink —— iPad 有线投屏到 Mac（原生分辨率）+ 无损级录屏
+//  LunoScreenLink —— iPad 有线投屏到 Mac（原生分辨率）+ 无损级录屏
 //  纯 AVFoundation / AppKit 实现，无第三方依赖。
 //
 
@@ -24,7 +24,7 @@ func enableIOSScreenCaptureDevices() {
     let status = CMIOObjectSetPropertyData(CMIOObjectID(kCMIOObjectSystemObject), &addr, 0, nil,
                                            UInt32(MemoryLayout<UInt32>.size), &on)
     if status != 0 {
-        NSLog("ScreenLink: 开启 iOS 屏幕采集设备失败 OSStatus %d", status)
+        NSLog("LunoScreenLink: 开启 iOS 屏幕采集设备失败 OSStatus %d", status)
     }
 }
 
@@ -85,11 +85,11 @@ func humanTime(_ seconds: Double) -> String {
     return String(format: "%02d:%02d", s / 60, s % 60)
 }
 
-/// 默认目录：~/Movies/ScreenLink
+/// 默认目录：~/Movies/LunoScreenLink
 func defaultRecordingsDirectory() -> URL {
     let movies = FileManager.default.urls(for: .moviesDirectory, in: .userDomainMask).first
         ?? FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Movies")
-    return movies.appendingPathComponent("ScreenLink", isDirectory: true)
+    return movies.appendingPathComponent("LunoScreenLink", isDirectory: true)
 }
 
 /// 当前录制目录（用户可以在界面上改到外置硬盘）
@@ -702,6 +702,13 @@ final class PreviewView: NSView {
     }
 
     func show(pixelBuffer: CVPixelBuffer, displayBuffer: CMSampleBuffer?, enhanced: Bool) {
+        // 纯净窗口输出：喂同一份帧（没开窗时 feed 内部直接返回，零开销）
+        if let buffer = displayBuffer {
+            CleanWindowOutput.shared.feed(sampleBuffer: buffer)
+        } else {
+            CleanWindowOutput.shared.feed(pixelBuffer: pixelBuffer, format: nil)
+        }
+
         if enhanced || !displayLayerOK {
             videoLayer.isHidden = true
             imageLayer.isHidden = false
@@ -954,7 +961,7 @@ final class WirelessReceiver {
         }
         let p = Process()
         p.executableURL = URL(fileURLWithPath: bin)
-        p.arguments = ["-n", "ScreenLink", "-nh",
+        p.arguments = ["-n", "LunoScreenLink", "-nh",
                        "-s", resolution, "-fps", "\(fps)",
                        "-mp4", mp4Base.path]
         var env = ProcessInfo.processInfo.environment
@@ -1735,7 +1742,7 @@ final class MirrorController: NSObject, AVCaptureVideoDataOutputSampleBufferDele
             devicePopup.isEnabled = false
             mirrorButton.isEnabled = false
             stopMirroring()
-            log("没找到画面源。请依次确认：① iPhone / iPad 解锁并点「信任」；② 信任后必须拔掉线重新插一次（系统要等重插才发布采集设备）；③ 设置 → 隐私与安全性 → 摄像头 里勾上 ScreenLink。")
+            log("没找到画面源。请依次确认：① iPhone / iPad 解锁并点「信任」；② 信任后必须拔掉线重新插一次（系统要等重插才发布采集设备）；③ 设置 → 隐私与安全性 → 摄像头 里勾上 LunoScreenLink。")
         } else {
             devicePopup.isEnabled = true
             mirrorButton.isEnabled = true
@@ -1826,7 +1833,7 @@ final class MirrorController: NSObject, AVCaptureVideoDataOutputSampleBufferDele
         let device = devices[devicePopup.indexOfSelectedItem]
         ensureCameraAccess { granted in
             guard granted else {
-                self.log("没有摄像头（采集设备）权限：系统设置 → 隐私与安全性 → 摄像头 → 勾选 ScreenLink，再回来重试。")
+                self.log("没有摄像头（采集设备）权限：系统设置 → 隐私与安全性 → 摄像头 → 勾选 LunoScreenLink，再回来重试。")
                 return
             }
             self.startMirroring(with: device)
@@ -1934,8 +1941,8 @@ final class MirrorController: NSObject, AVCaptureVideoDataOutputSampleBufferDele
         secondButton.title = "第二台设备"
         if let win = rootView.window {
             win.title = (n == "设备")
-                ? "ScreenLink \(UpdateChecker.currentVersion) — 有线投屏 / 无损级录屏"
-                : "ScreenLink \(UpdateChecker.currentVersion) — \(n) 投屏 / 无损级录屏"
+                ? "LunoScreenLink \(UpdateChecker.currentVersion) — 有线投屏 / 无损级录屏"
+                : "LunoScreenLink \(UpdateChecker.currentVersion) — \(n) 投屏 / 无损级录屏"
         }
         updateInfoLabel()
     }
@@ -2935,7 +2942,7 @@ final class MirrorController: NSObject, AVCaptureVideoDataOutputSampleBufferDele
             try rec.start(mp4Base: URL(fileURLWithPath: base), resolution: "1920x1080", fps: 60)
             receiver = rec
             wirelessButton.title = "■ 停止接收"
-            log("无线接收已开启：iPad 控制中心 →「屏幕镜像」→ 选「ScreenLink」。画面在接收窗口里，同时录到 \(base).1.H264.AAC.mp4；再点一次按钮即停止。")
+            log("无线接收已开启：iPad 控制中心 →「屏幕镜像」→ 选「LunoScreenLink」。画面在接收窗口里，同时录到 \(base).1.H264.AAC.mp4；再点一次按钮即停止。")
         } catch {
             log("无线接收启动失败：\(error.localizedDescription)")
             NSSound.beep()
@@ -3025,7 +3032,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             backing: .buffered,
             defer: false
         )
-        window.title = "ScreenLink \(UpdateChecker.currentVersion) — 有线投屏 / 无损级录屏"
+        window.title = "LunoScreenLink \(UpdateChecker.currentVersion) — 有线投屏 / 无损级录屏"
         window.contentView = controller.rootView
         window.minSize = NSSize(width: 1120, height: 680)
         window.center()
@@ -3034,6 +3041,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
         buildStatusItem()
         registerHotKeys()
+
+        // 纯净窗口输出：单独开一个只有画面、没有任何控件的窗口，供 OBS 窗口采集 / 会议软件抓画面
+        CleanWindowOutput.shared.install()
+        CleanWindowOutput.shared.onLog = { [weak self] s in self?.controller?.log(s) }
 
         NSApp.activate(ignoringOtherApps: true)
 
@@ -3053,7 +3064,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private func buildStatusItem() {
         let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         item.button?.title = "◉"
-        item.button?.toolTip = "ScreenLink"
+        item.button?.toolTip = "LunoScreenLink"
         let menu = NSMenu()
         menu.delegate = self
         menu.addItem(withTitle: "显示主窗口", action: #selector(showWindow(_:)), keyEquivalent: "")
@@ -3068,7 +3079,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         menu.addItem(withTitle: "更改录制目录…", action: #selector(menuPickDirectory(_:)), keyEquivalent: "")
         menu.addItem(withTitle: "打开录制文件夹", action: #selector(menuOpenFolder(_:)), keyEquivalent: "")
         menu.addItem(.separator())
-        menu.addItem(withTitle: "退出 ScreenLink", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "")
+        menu.addItem(withTitle: "退出 LunoScreenLink", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "")
         for mi in menu.items { mi.target = (mi.action == #selector(NSApplication.terminate(_:)) ? nil : self) }
         item.menu = menu
         statusItem = item
@@ -3148,11 +3159,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let appItem = NSMenuItem()
         mainMenu.addItem(appItem)
         let appMenu = NSMenu()
-        appMenu.addItem(withTitle: "关于 ScreenLink", action: #selector(NSApplication.orderFrontStandardAboutPanel(_:)), keyEquivalent: "")
+        appMenu.addItem(withTitle: "关于 LunoScreenLink", action: #selector(NSApplication.orderFrontStandardAboutPanel(_:)), keyEquivalent: "")
         appMenu.addItem(.separator())
-        appMenu.addItem(withTitle: "隐藏 ScreenLink", action: #selector(NSApplication.hide(_:)), keyEquivalent: "h")
+        appMenu.addItem(withTitle: "隐藏 LunoScreenLink", action: #selector(NSApplication.hide(_:)), keyEquivalent: "h")
         appMenu.addItem(.separator())
-        appMenu.addItem(withTitle: "退出 ScreenLink", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
+        appMenu.addItem(withTitle: "退出 LunoScreenLink", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
         appItem.submenu = appMenu
 
         let editItem = NSMenuItem()
@@ -3275,7 +3286,7 @@ if CommandLine.arguments.contains("--airplayprobe") {
 
 if CommandLine.arguments.contains("--airplaylist") {
     // 诊断：列出所有窗口和应用，确认「隔空播放接收器」把画面放在哪个窗口里
-    print("=== ScreenLink AirPlay 窗口诊断 ===")
+    print("=== LunoScreenLink AirPlay 窗口诊断 ===")
     if #available(macOS 14.0, *) {
         var done = false
         var lines: [String] = []
@@ -3302,7 +3313,7 @@ if CommandLine.arguments.contains("--airplaylist") {
 
 if CommandLine.arguments.contains("--airplaytest") {
     // 验证：找本机 AirPlay 接收窗口 → 抓 5 秒 → 报帧数 / 分辨率，并落一个短视频确认编码链路
-    print("=== ScreenLink AirPlay 窗口采集自测 ===")
+    print("=== LunoScreenLink AirPlay 窗口采集自测 ===")
     if #available(macOS 14.0, *) {
         var windows: [SCWindow] = []
         var errText: String?

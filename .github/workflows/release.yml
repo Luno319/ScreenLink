@@ -27,9 +27,9 @@ jobs:
           TAG="${{ github.ref_name }}"
           if [ -n "${{ inputs.tag }}" ]; then TAG="${{ inputs.tag }}"; fi
           VER="${TAG#v}"
-          ZIP="dist/ScreenLink-${VER}.zip"
+          ZIP="dist/LunoScreenLink-${VER}.zip"
           if [ ! -f "$ZIP" ]; then
-            ZIP="$(ls dist/ScreenLink-*.zip | sort -V | tail -1)"
+            ZIP="$(ls dist/LunoScreenLink-*.zip | sort -V | tail -1)"
           fi
           test -f "$ZIP"
           echo "TAG=$TAG" >> "$GITHUB_ENV"
@@ -45,5 +45,5 @@ jobs:
           if gh release view "$TAG" >/dev/null 2>&1; then
             gh release upload "$TAG" "$ZIP" --clobber
           else
-            gh release create "$TAG" "$ZIP" --title "ScreenLink $TAG" --notes-file RELEASE_NOTES.md
+            gh release create "$TAG" "$ZIP" --title "LunoScreenLink $TAG" --notes-file RELEASE_NOTES.md
           fi

@@ -1,6 +1,6 @@
 //
 //  AirPlayWindow.swift
-//  ScreenLink
+//  LunoScreenLink
 //
 //  本机「隔空播放接收器」窗口采集：iPad 无线投屏到这台 Mac 时，
 //  系统把画面开在一个属于 AirPlayUIAgent 的窗口里，这里用 ScreenCaptureKit

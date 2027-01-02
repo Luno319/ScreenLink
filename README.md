@@ -1,6 +1,6 @@
-# ScreenLink — iPad 有线投屏到 Mac + 无损级录屏
+# LunoScreenLink — iPad 有线投屏到 Mac + 无损级录屏
 
-> **直接下载**：[最新 Release](https://github.com/Luno319/ScreenLink/releases/latest) 里的 zip，解压后双击 `ScreenLink.app` 即可用，无需安装。
+> **直接下载**：[最新 Release](https://github.com/Luno319/ScreenLink/releases/latest) 里的 zip，解压后双击 `LunoScreenLink.app` 即可用，无需安装。
 > **更新记录**：见 [CHANGELOG.md](CHANGELOG.md)。
 
 一个自己跑在 Mac 上的小工具：iPad 用 **双头 Type-C 数据线** 连到 Mac 后，把 iPad 画面实时接进 Mac 的窗口（连续帧、最长 60fps），并且自带**逐帧全帧录制（ProRes + 原声）**和**无损 PNG 截图**。
@@ -8,10 +8,10 @@
 已经编译好，双击就能用：
 
 ```
-ScreenLink/ScreenLink.app
+LunoScreenLink/LunoScreenLink.app
 ```
 
-想放到「启动台 / 应用程序」里，把 `ScreenLink.app` 拖进 `应用程序` 文件夹即可（首次打开若提示未验证开发者，右键 →「打开」）。
+想放到「启动台 / 应用程序」里，把 `LunoScreenLink.app` 拖进 `应用程序` 文件夹即可（首次打开若提示未验证开发者，右键 →「打开」）。
 
 界面是**卡片式分组**：顶部「设备 / 画面 / 无线·多设备 / 整屏录制」，中部「录制 / 音频 / 音量·电平」，下部「画中画 / 画面与输出」，每组一张圆角卡、带小标题和图标；预览区是带描边的圆角容器，没画面时中间会提示下一步该点哪儿。
 
@@ -27,7 +27,7 @@ ScreenLink/ScreenLink.app
 | 声音 | **能录，也能直接听**：iPad 声音随画面同一条通道进来，成片音轨实测为 **PCM 48kHz 立体声（2 声道）**；不录制时也会实时从 Mac 扬声器播放 |
 | 体积/速度 | HEVC 高画质：**68.9 秒的片子 264 MB ≈ 30.5 Mbps（约 3.8 MB/s）**；同样内容的 ProRes 4444 实测 78 MB/s（6.48 秒 504.5 MB）—— 差约 20 倍 |
 | 文件格式 | `.mov`（ProRes 4444 + Linear PCM）、单帧 `.png` |
-| 录屏幕（Mac 本机屏） | **3024 × 1964 @60fps**（内置 Retina 真实物理像素），HEVC + AAC 48kHz 双声道，实测约 **10 Mbps（≈1.3 MB/s）**；`投屏录屏` 前缀，同样落在 `~/Movies/ScreenLink/` |
+| 录屏幕（Mac 本机屏） | **3024 × 1964 @60fps**（内置 Retina 真实物理像素），HEVC + AAC 48kHz 双声道，实测约 **10 Mbps（≈1.3 MB/s）**；`投屏录屏` 前缀，同样落在 `~/Movies/LunoScreenLink/` |
 
 一句话：**画面、声音、时长都是真的实时录制**，不是定时截一张张静态图拼起来的。
 
@@ -37,7 +37,7 @@ ScreenLink/ScreenLink.app
 
 1. 用**支持数据传输**的双 Type-C 线连接 iPad 和 Mac（只能充电的线不行）。
 2. 解锁 iPad，屏幕上弹出「要信任此电脑吗？」→ 点 **信任** 并输入密码。
-3. 打开 `ScreenLink.app`，顶部下拉框会自动出现你的 iPad（如「iPad Pro」）；没出现就点 **刷新设备**。
+3. 打开 `LunoScreenLink.app`，顶部下拉框会自动出现你的 iPad（如「iPad Pro」）；没出现就点 **刷新设备**。
 4. 点 **开始镜像**，第一次会请求「摄像头」权限 —— 这是系统把 iPad 屏幕采集设备归类为摄像头，必须允许，画面才会出来。
 5. 画面出来后：
    - **适应窗口 / 1:1 像素 / 2× 放大**：切换显示比例。1:1 是「屏幕一个物理像素对应画面一个像素」，能看清每个像素点。
@@ -46,7 +46,7 @@ ScreenLink/ScreenLink.app
    - **⌘S 或「截图」** 导出当前帧的 PNG（真·无损）。
    - **打开录制文件夹** 直达输出目录。
 
-录制/截图默认放在：`~/Movies/ScreenLink`
+录制/截图默认放在：`~/Movies/LunoScreenLink`
 文件名形如 `iPad 录屏 2026-12-31 22-30-15.mov`、`iPad 截图 2026-12-31 22-30-15.png`。
 
 ---
@@ -75,7 +75,7 @@ ScreenLink/ScreenLink.app
 - **投屏到屏幕**：把画面全屏推到指定显示器（下拉框可选，比如外接显示器 / 投影仪），按 `Esc` 退出；适合上课、演示、直播时把 iPad 放大给一屋子人看。
 - **AirPlay 无线**：一键跳到系统「隔空投送与接力」，开启「隔空播放接收器」后，在 iPad 控制中心点「屏幕镜像」就能无线投到 Mac（这条是 Apple 自己的压缩通道，画质约 1080p 级、有延迟，不能无损；投过来的全屏画面可以用下面的「● 录屏幕」录下来，见第四节）。
 - **无线接收（⌘⇧W）**：把开源接收器 [UxPlay](https://github.com/FDH2/UxPlay) 当后端拉起来，让本工具自己当 AirPlay 接收端——接收窗口里直接出画面，同时把流原样写成 `无线录屏 yyyy-MM-dd HH-mm-ss.n.H264.AAC.mp4`（不二次编码）。**需要本机已装 `uxplay`，否则按钮会提示后端未就绪**，见第四节路子 B。
-- **● 录屏幕（录 Mac 自己这块屏）**：不经过 iPad 采集通道，直接录 Mac 屏幕（含系统声音），所以**系统 AirPlay 无线投到 Mac 的全屏画面也能录**。按屏幕的真实物理像素录（内置 Retina 实测 3024×1964 @60fps），HEVC + AAC 48k 双声道，文件落在 `~/Movies/ScreenLink/`；停止时会等系统把文件封装完（moov）再报「已保存」，不会留下打不开的 mov。需 macOS 15+ 与「录屏与系统录音」授权。
+- **● 录屏幕（录 Mac 自己这块屏）**：不经过 iPad 采集通道，直接录 Mac 屏幕（含系统声音），所以**系统 AirPlay 无线投到 Mac 的全屏画面也能录**。按屏幕的真实物理像素录（内置 Retina 实测 3024×1964 @60fps），HEVC + AAC 48k 双声道，文件落在 `~/Movies/LunoScreenLink/`；停止时会等系统把文件封装完（moov）再报「已保存」，不会留下打不开的 mov。需 macOS 15+ 与「录屏与系统录音」授权。
 - 丢帧计数显示在底部，录制中实时显示时长与文件体积。
 - 录制中关窗口 / 退出程序，会先把文件正常收尾再退出，不会留下损坏的视频。
 - 分辨率/帧率实时显示；如果系统给的不是设备原生分辨率，底部提示会明确告诉你。
@@ -94,13 +94,13 @@ ScreenLink/ScreenLink.app
 
 ### v1.5 新增
 
-- **录制暂停 / 继续**：录制中「❚❚ 暂停录制」或 `⌘⇧P`，暂停时一帧不写；继续后时间轴自动扣掉暂停时长，成片里没有静止画面或静音段，仍是单个文件。回归自测：`./ScreenLink.app/Contents/MacOS/ScreenLink --pausetest`。
+- **录制暂停 / 继续**：录制中「❚❚ 暂停录制」或 `⌘⇧P`，暂停时一帧不写；继续后时间轴自动扣掉暂停时长，成片里没有静止画面或静音段，仍是单个文件。回归自测：`./LunoScreenLink.app/Contents/MacOS/LunoScreenLink --pausetest`。
 - **音量滑杆**：底部 0–100% 滑杆实时调 Mac 端播放音量，值记忆。
 - **音频电平表**：实时峰值 dBFS，接近 0 dB 变色，用来判断 iPad 那头是否已经录爆。
 - **录制文件列表**：一个新窗口列全部录制产物（缩略图 + 时长 + 大小 + 时间），支持播放 / 在 Finder 中显示 / 转 mp4 / 删到废纸篓 / 刷新。
 - **画中画位置可拖**：「摆放小窗…」打开一块等比屏幕示意图，鼠标把小窗拖到任意位置，松手即生效（录制中也能改）；另有四角下拉和 20–50% 大小滑杆，都会记忆。
 - **旋转画面**：一键把预览 / 投屏画面转 90°（竖着用 iPad 时画面横躺的情况），会记忆；设备改变分辨率时自动适配布局并在日志提示。
-- **录制目录可改**：可以把录制 / 截图 / 转码输出指到任意文件夹（比如外置硬盘），选回默认即恢复 `~/Movies/ScreenLink`。
+- **录制目录可改**：可以把录制 / 截图 / 转码输出指到任意文件夹（比如外置硬盘），选回默认即恢复 `~/Movies/LunoScreenLink`。
 - 菜单栏新增「暂停 / 继续录制 `⌘⇧P`」「录制列表…」「更改录制目录…」。
 
 ### v1.5.1 新增
@@ -116,6 +116,17 @@ ScreenLink/ScreenLink.app
 - 窗口声音：勾「同时录设备声音」时尝试一并录进第 1 条音轨；若系统不支持窗口音频，自动退回只抓画面并在日志说明。
 - **定帧率补帧**：ScreenCaptureKit 只在画面变化时给帧，桌面静的时候一秒钟可能一帧都不来（实测 5 秒 1 帧）。现在缓存最新一帧按固定帧率重复输出（默认 30fps，源给得快就自动到 60fps），预览和录制都是连续帧，静止画面也能量出正确时长，且因为画面没变 HEVC 压得极小。
 - 新增两个命令行自测：`--airplaylist`（列出所有窗口归属，排查系统把镜像画面放在哪个窗口）、`--airplaytest`（自动找窗口抓 5 秒，报帧数与分辨率并落盘一个短视频 + 首帧 PNG）。
+
+### v1.7 新增
+
+- **改名 LunoScreenLink**：App、可执行文件、菜单栏、窗口标题、录制默认目录（`~/Movies/LunoScreenLink`）都带 Luno 前缀；Bundle ID 仍是 `com.luo.screenlink`，所以升级不用重新授权。
+- **输出纯净窗口**（菜单 → LunoScreenLink → 输出纯净窗口）：开一个无边框、无按钮、无日志的窗口，只显示设备画面，标题固定 **`LunoScreenLink 纯净画面`**。OBS 加「窗口采集」、腾讯会议 / 飞书 / Zoom 选「共享窗口」，挑这个标题即可——抓到的画面里绝不会混进本工具的界面。
+  - 尺寸是**设备原生像素 1:1**（有线 iPad 1718×1200），缩了就等于降分辨率，所以不给更小的选项。
+  - 默认作为主界面的子窗口躲在它后面（主界面拖动它跟着走），主界面不够大时会自动放大到铺满屏幕把黑边藏住；主界面改尺寸后自动重摆。
+  - 窗口不吃鼠标事件（点不到、不会挡操作），也没有最小化按钮（免得外部软件抓不到）。
+  - 不开窗时每帧只是一次空返回，不额外占内存；开窗后复用同一份 `CMSampleBuffer`，不复制像素。
+  - 说清边界：它输出的是「一个窗口」，给别的软件**抓窗口**用；它本身不是系统摄像头设备。macOS 14 起自签应用做不了系统级虚拟摄像头（DAL 插件已被 Apple 停用，真摄像头必须 Apple 开发者 ID + 系统扩展 + 手动批准），所以这条路是零签名门槛、今天就能用的最短路径。
+- **构建脚本签名不再卡壳**：`build.sh` 用专用钥匙串 `LunoSigning.keychain-db` 里的固定证书签名，签名期间临时隔离钥匙串搜索列表，不再弹「codesign 想访问密钥」的密码框，也不会白等 45 秒退化成自签名。同一签名身份重编，屏幕录制 / 摄像头授权不会重置。
 
 ---
 
@@ -141,7 +152,7 @@ ScreenLink/ScreenLink.app
 - 控制中心进程里有「真画面窗口」和「占位窗口」两块，本工具优先选 layer 0 那块；万一抓到黑屏，日志会直接提示重选。
 - iPad 锁屏或停止投屏后窗口会变黑：日志会提示「已经 2 秒没有收到新的镜像画面」，录制不会中断也不会崩。
 
-命令行自测：`./ScreenLink.app/Contents/MacOS/ScreenLink --airplaylist`（列出所有窗口与归属应用，判断系统把镜像画面放在哪）和 `--airplaytest`（自动找窗口、抓 5 秒、报帧数与分辨率并落一个短视频）。
+命令行自测：`./LunoScreenLink.app/Contents/MacOS/LunoScreenLink --airplaylist`（列出所有窗口与归属应用，判断系统把镜像画面放在哪）和 `--airplaytest`（自动找窗口、抓 5 秒、报帧数与分辨率并落一个短视频）。
 
 ### 路子 A：macOS 自带接收器 + 本工具「● 录屏幕」（v1.5 起可用）
 
@@ -149,20 +160,20 @@ ScreenLink/ScreenLink.app
 2. iPad 控制中心 → 屏幕镜像 → 选你的 Mac 名字。画面会全屏铺到 Mac 上（这是系统行为，不经过本工具）。
 3. 回到本工具，用下拉框选中刚被投满的那块屏，点「● 录屏幕」。
 
-实测成片：**3024×1964 @60fps、HEVC + AAC 48kHz 双声道、约 10 Mbps（≈1.3 MB/s）**，文件落在 `~/Movies/ScreenLink/投屏录屏 ….mov`。投屏的声音走 Mac 音频输出，会一起被录进 AAC 音轨。
+实测成片：**3024×1964 @60fps、HEVC + AAC 48kHz 双声道、约 10 Mbps（≈1.3 MB/s）**，文件落在 `~/Movies/LunoScreenLink/投屏录屏 ….mov`。投屏的声音走 Mac 音频输出，会一起被录进 AAC 音轨。
 
 ### 路子 B：本工具自己当接收端（「无线接收」按钮，需要 uxplay 后端）
 
 点「无线接收」后，程序会把这些位置依次找一遍 `uxplay` 二进制，找到就以子进程方式拉起：
 
 ```
-ScreenLink.app/Contents/Resources/uxplay
+LunoScreenLink.app/Contents/Resources/uxplay
 /opt/homebrew/bin/uxplay
 /usr/local/bin/uxplay
 PATH 里的 uxplay
 ```
 
-跑起来的参数：`-n ScreenLink -nh -s 1920x1080 -fps 60 -mp4 <~/Movies/ScreenLink/无线录屏 时间戳>`。iPad 控制中心里会出现名为 **ScreenLink** 的接收端，选中即开始投；画面在接收窗口里，同时由 uxplay 直出 `无线录屏 ….n.H264.AAC.mp4`（流式落盘，不二次编码）。再点一次按钮停止。
+跑起来的参数：`-n LunoScreenLink -nh -s 1920x1080 -fps 60 -mp4 <~/Movies/LunoScreenLink/无线录屏 时间戳>`。iPad 控制中心里会出现名为 **LunoScreenLink** 的接收端，选中即开始投；画面在接收窗口里，同时由 uxplay 直出 `无线录屏 ….n.H264.AAC.mp4`（流式落盘，不二次编码）。再点一次按钮停止。
 
 **前提**：本机得先有 UxPlay。一条命令搞定（仓库里现成的脚本）：
 
@@ -179,7 +190,7 @@ cmake -S . -B build -DCMAKE_BUILD_TYPE=Release && cmake --build build -j
 sudo install -m 755 build/uxplay /opt/homebrew/bin/uxplay
 ```
 
-> 实测记录（2027-01-02，本机）：`brew install gstreamer` 现在是一次装全（1.28.10_2，瓶装包，不用编译），配合 libplist 2.9.1 + cmake，UxPlay 1.74 编译通过，产物 4958808 字节。App 点「无线接收」后实测：uxplay 以子进程拉起（参数与上面列表一致），Bonjour 上出现名为 **ScreenLink** 的 `_airplay._tcp` 服务，iPad 镜像列表里能直接看到并选中。注意 GStreamer 依赖较多（安装体积几百 MB），首次装会拉一堆依赖。
+> 实测记录（2027-01-02，本机）：`brew install gstreamer` 现在是一次装全（1.28.10_2，瓶装包，不用编译），配合 libplist 2.9.1 + cmake，UxPlay 1.74 编译通过，产物 4958808 字节。App 点「无线接收」后实测：uxplay 以子进程拉起（参数与上面列表一致），Bonjour 上出现名为 **LunoScreenLink** 的 `_airplay._tcp` 服务，iPad 镜像列表里能直接看到并选中。注意 GStreamer 依赖较多（安装体积几百 MB），首次装会拉一堆依赖。
 
 ---
 
@@ -196,13 +207,13 @@ sudo install -m 755 build/uxplay /opt/homebrew/bin/uxplay
 - 底部提示「会话已建立但还没收到画面」基本就是上面两种原因。
 
 **点「开始镜像」没反应 / 提示没权限**
-系统设置 → 隐私与安全性 → 摄像头 → 勾选 `ScreenLink`。录声音同理需要麦克风权限。
+系统设置 → 隐私与安全性 → 摄像头 → 勾选 `LunoScreenLink`。录声音同理需要麦克风权限。
 
 **录出来文件很大**
 默认已经是最省空间的 `HEVC 高画质`（实测约 3.8 MB/s）。若之前手动选了 ProRes，切回来即可；ProRes 是给剪辑交接用的中间编码，体积是 HEVC 的十几二十倍。
 
 **点「● 录屏幕」提示没权限 / 启动失败**
-系统设置 → 隐私与安全性 → 录屏与系统录音 → 勾选 `ScreenLink`（这条权限**不会弹框**，只能手动勾）。如果之前拒绝过、或换了签名重新编译，要先用「−」删掉旧条目再用「+」把 `/Applications/ScreenLink.app` 加回来——只把开关关了再打开是不会生效的。
+系统设置 → 隐私与安全性 → 录屏与系统录音 → 勾选 `LunoScreenLink`（这条权限**不会弹框**，只能手动勾）。如果之前拒绝过、或换了签名重新编译，要先用「−」删掉旧条目再用「+」把 `/Applications/LunoScreenLink.app` 加回来——只把开关关了再打开是不会生效的。
 
 **「● 录屏幕」录出来会不会很大**
 实测 3024×1964 @60fps 约 **10 Mbps ≈ 1.3 MB/s**（13 秒 16 MB，比 iPad 采集那档还省）。想更小就把下拉框切到「HEVC 省空间」再录；这是 HEVC 硬件编码，和 iPad 采集录制共用同一个档位下拉框。
@@ -212,7 +223,7 @@ sudo install -m 755 build/uxplay /opt/homebrew/bin/uxplay
 
 **点「无线接收」提示找不到 uxplay**
 
-先跑 `./tools/build-uxplay.sh`（见第四节路子 B）。装好后不用重启 ScreenLink，再点一次按钮即可。
+先跑 `./tools/build-uxplay.sh`（见第四节路子 B）。装好后不用重启 LunoScreenLink，再点一次按钮即可。
 这是 UxPlay 后端没装，不是本工具的 bug：按第四节路子 B 先装 GStreamer 和 UxPlay；不想装东西就用路子 A（系统接收器 + 「● 录屏幕」），效果一样能录下来。
 
 **v1.4 的新按钮都在哪 / 快捷键是什么**
@@ -241,8 +252,8 @@ iOS 的行为：一接上镜像/有线通道，音频路由就交给接收端。
 ## 六、源码与重新编译
 
 ```
-ScreenLink/
-├── ScreenLink.app          # 编译好的成品（双击运行）
+LunoScreenLink/
+├── LunoScreenLink.app          # 编译好的成品（双击运行）
 ├── main.swift              # 主界面与采集/录制逻辑（AppKit + AVFoundation + ScreenCaptureKit）
 ├── Extra.swift             # 热键、检查更新、转码、画中画录制、第二台 iPad 窗口
 ├── Info.plist              # 应用配置（含权限用途说明）
@@ -269,8 +280,8 @@ SIGN_ID="你的证书名" ./build.sh
 诊断命令（不用开界面）：
 
 ```bash
-./ScreenLink.app/Contents/MacOS/ScreenLink --probe      # 列出当前能看到的画面源
-./ScreenLink.app/Contents/MacOS/ScreenLink --selftest   # 合成帧跑一遍四种编码，验证录制链路
+./LunoScreenLink.app/Contents/MacOS/LunoScreenLink --probe      # 列出当前能看到的画面源
+./LunoScreenLink.app/Contents/MacOS/LunoScreenLink --selftest   # 合成帧跑一遍四种编码，验证录制链路
 ```
 
 环境要求：macOS 13+（你的 Mac 是 macOS 26.1，Apple Silicon，用命令行工具里的 Swift 6.2 编译），不需要装 Xcode。

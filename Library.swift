@@ -1,5 +1,5 @@
 //
-//  ScreenLink —— 录制文件列表 + 画中画位置拖拽面板
+//  LunoScreenLink —— 录制文件列表 + 画中画位置拖拽面板
 //
 
 import AppKit
@@ -51,7 +51,7 @@ final class RecordingLibraryWindow: NSObject, NSTableViewDataSource, NSTableView
         let w = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 900, height: 560),
                          styleMask: [.titled, .closable, .miniaturizable, .resizable],
                          backing: .buffered, defer: false)
-        w.title = "ScreenLink — 录制文件"
+        w.title = "LunoScreenLink — 录制文件"
         w.minSize = NSSize(width: 720, height: 400)
 
         let root = NSView()
