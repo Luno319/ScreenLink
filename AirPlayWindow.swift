@@ -13,6 +13,27 @@ import CoreMedia
 import CoreGraphics
 import ScreenCaptureKit
 
+// MARK: - 屏幕录制权限的静默查询
+
+/// 屏幕录制权限的唯一入口。
+/// 要点：`CGPreflightScreenCaptureAccess()` 只是**查询**，不会弹窗；
+/// 只要它说没授权，就绝不去碰 `SCShareableContent` / `SCStream` —— 那些调用一碰，
+/// 系统就会弹「想要录制你的屏幕和系统音频」，用户明明已经开过也照弹。
+enum ScreenPermission {
+    /// 当前是否已经有屏幕录制权限（查询，不弹窗）
+    static var granted: Bool { CGPreflightScreenCaptureAccess() }
+
+    /// 用户主动点录制 / 投屏 / AirPlay 时才调：真没权限就弹一次系统框，有权限就什么都不做
+    @discardableResult
+    static func requestIfNeeded() -> Bool {
+        if granted { return true }
+        return CGRequestScreenCaptureAccess()
+    }
+
+    /// 给界面用的一句话说明
+    static let hint = "去 系统设置 → 隐私与安全性 → 录屏与系统录音 里勾上 LunoScreenLink"
+}
+
 @available(macOS 14.0, *)
 final class AirPlayWindowCapture: NSObject, SCStreamOutput {
 
@@ -88,7 +109,12 @@ final class AirPlayWindowCapture: NSObject, SCStreamOutput {
     }
 
     /// 列出当前所有 AirPlay 接收窗口（iPad 没投过来时会是空数组）
+    /// 没屏幕录制权限时直接返回，不去调 SCShareableContent —— 那个调用会弹系统权限框
     static func candidates(_ completion: @escaping ([SCWindow], String?) -> Void) {
+        guard ScreenPermission.granted else {
+            completion([], "还没拿到屏幕录制权限（\(ScreenPermission.hint)），这次不弹窗打扰")
+            return
+        }
         SCShareableContent.getExcludingDesktopWindows(false, onScreenWindowsOnly: false) { content, error in
             if let error {
                 completion([], error.localizedDescription)

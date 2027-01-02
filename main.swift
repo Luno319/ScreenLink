@@ -1211,24 +1211,36 @@ final class MirrorController: NSObject, AVCaptureVideoDataOutputSampleBufferDele
         startDevicePolling()
     }
 
-    /// macOS 必须已获摄像头授权，iOS 屏幕采集设备才会被系统发布出来
+    /// macOS 必须已获摄像头授权，iOS 屏幕采集设备才会被系统发布出来。
+    /// 原则：**只有这台机器第一次装完第一次打开时才主动弹授权框**，之后启动一律安静，
+    /// 真没权限就只在界面上说一句，等他点「刷新设备」/「开始镜像」时再弹。
     private func requestCameraThenRefresh() {
-        diag("请求阶段 auth=\(AVCaptureDevice.authorizationStatus(for: .video).rawValue)")
-        switch AVCaptureDevice.authorizationStatus(for: .video) {
+        let auth = AVCaptureDevice.authorizationStatus(for: .video)
+        diag("请求阶段 auth=\(auth.rawValue) · 扫描 AirPlay 关闭")
+        switch auth {
         case .authorized:
-            refreshDevices()
+            refreshDevices(scanAirPlay: false)
         case .notDetermined:
-            log("正在请求摄像头权限（系统把 iPad 屏幕采集设备归类为摄像头），请点「允许」。")
-            AVCaptureDevice.requestAccess(for: .video) { granted in
-                diag("requestAccess 回调 granted=\(granted) auth=\(AVCaptureDevice.authorizationStatus(for: .video).rawValue)")
-                DispatchQueue.main.async { [weak self] in
-                    enableIOSScreenCaptureDevices()
-                    self?.refreshDevices()
+            let askedBefore = UserDefaults.standard.bool(forKey: "didAskCamera")
+            if askedBefore {
+                diag("之前问过摄像头权限，启动阶段不再打扰")
+                refreshDevices(scanAirPlay: false)
+                log("还没拿到摄像头权限（系统把 iPad 屏幕采集设备算作摄像头）：点「刷新设备」会弹一次授权，允许后 iPad / iPhone 才会出现在列表里。")
+            } else {
+                UserDefaults.standard.set(true, forKey: "didAskCamera")
+                log("正在请求摄像头权限（系统把 iPad 屏幕采集设备归类为摄像头），请点「允许」。")
+                AVCaptureDevice.requestAccess(for: .video) { granted in
+                    diag("requestAccess 回调 granted=\(granted) auth=\(AVCaptureDevice.authorizationStatus(for: .video).rawValue)")
+                    DispatchQueue.main.async { [weak self] in
+                        enableIOSScreenCaptureDevices()
+                        self?.refreshDevices(scanAirPlay: false)
+                    }
                 }
             }
         default:
             diag("auth 非未决定，直接刷新")
-            refreshDevices()
+            refreshDevices(scanAirPlay: false)
+            log("摄像头权限被拒了：系统设置 → 隐私与安全性 → 摄像头 → 勾选 LunoScreenLink，然后点「刷新设备」。")
         }
     }
 
@@ -1239,7 +1251,7 @@ final class MirrorController: NSObject, AVCaptureVideoDataOutputSampleBufferDele
             guard let self, self.session == nil else { return }
             let found = MirrorController.externalVideoDevices()
             if found.count != self.devices.count {
-                self.refreshDevices()
+                self.refreshDevices(scanAirPlay: false)
             }
         }
     }
@@ -1836,12 +1848,21 @@ final class MirrorController: NSObject, AVCaptureVideoDataOutputSampleBufferDele
 
     @objc private func deviceListChanged(_ note: Notification) {
         DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) { [weak self] in
-            self?.refreshDevices()
+            self?.refreshDevices(scanAirPlay: false)
             self?.refreshMicPopup()
         }
     }
 
-    @objc private func refreshTapped(_ sender: Any?) { refreshDevices() }
+    /// 用户主动点「刷新设备」：这时候才允许弹权限框（摄像头没定就请求，屏幕录制没授权才提示）
+    @objc private func refreshTapped(_ sender: Any?) {
+        ensureCameraAccess { [weak self] granted in
+            guard let self else { return }
+            if !granted, AVCaptureDevice.authorizationStatus(for: .video) != .notDetermined {
+                self.log("摄像头权限没给，「刷新设备」拿不到 iPad / iPhone：\(ScreenPermission.hint)（摄像头那一栏）")
+            }
+            self.refreshDevices()
+        }
+    }
 
     // MARK: 麦克风选择
 
@@ -1909,7 +1930,10 @@ final class MirrorController: NSObject, AVCaptureVideoDataOutputSampleBufferDele
         }
     }
 
-    func refreshDevices() {
+    /// - Parameter scanAirPlay: 要不要顺带扫 AirPlay 接收窗口。扫描要走 ScreenCaptureKit，
+    ///   没授权时系统会弹「想要录制你的屏幕和系统音频」，所以启动、轮询这些自动路径传 false，
+    ///   只在用户点「刷新设备」这种主动动作里才 true。
+    func refreshDevices(scanAirPlay: Bool = true) {
         let found = MirrorController.externalVideoDevices()
         diag("refreshDevices → 找到 \(found.count) 个：\(found.map { $0.localizedName }.joined(separator: " / "))；auth=\(AVCaptureDevice.authorizationStatus(for: .video).rawValue)")
         let previousName = devices.indices.contains(devicePopup.indexOfSelectedItem)
@@ -1932,7 +1956,12 @@ final class MirrorController: NSObject, AVCaptureVideoDataOutputSampleBufferDele
             setDeviceNoun(found[pick].localizedName)
             log("检测到画面源：" + found.map { $0.localizedName }.joined(separator: "、") + " —— 选中后点「开始镜像」。")
         }
-        refreshAirPlayWindows()
+        if scanAirPlay {
+            refreshAirPlayWindows()
+        } else if #available(macOS 14.0, *) {
+            // 自动路径一律不碰 ScreenCaptureKit，只放一条占位项，绝不弹权限框
+            applyAirPlayWindows([])
+        }
     }
 
     // MARK: AirPlay 接收窗口（无线）
@@ -2966,10 +2995,8 @@ final class MirrorController: NSObject, AVCaptureVideoDataOutputSampleBufferDele
 
     @available(macOS 15.0, *)
     private func startScreenRecording() {
-        // 不拿 preflight 当硬门槛（ad-hoc 签名下它常年返回 false），直接试，真没权限时系统会报错再引导
-        if !CGPreflightScreenCaptureAccess() {
-            CGRequestScreenCaptureAccess()
-        }
+        // 用户主动点「录屏幕」：真没权限才弹一次系统框；有权限什么都不做
+        ScreenPermission.requestIfNeeded()
         let screens = NSScreen.screens
         let idx = min(max(0, castScreenPopup.indexOfSelectedItem), max(0, screens.count - 1))
         let targetID = screens.indices.contains(idx)
@@ -3062,7 +3089,7 @@ final class MirrorController: NSObject, AVCaptureVideoDataOutputSampleBufferDele
 
     @available(macOS 15.0, *)
     private func startPiP() {
-        if !CGPreflightScreenCaptureAccess() { CGRequestScreenCaptureAccess() }
+        ScreenPermission.requestIfNeeded()   // 同上：只有用户主动点才可能弹一次
         let screens = NSScreen.screens
         let idx = min(max(0, castScreenPopup.indexOfSelectedItem), max(0, screens.count - 1))
         let targetID = screens.indices.contains(idx)
