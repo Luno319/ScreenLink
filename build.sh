@@ -44,7 +44,21 @@ sign_with_identity() {
   security unlock-keychain -p slsign "$KC" >/dev/null 2>&1 || true
   OLD_LIST=$(security list-keychains -d user | tr -d '"' | xargs)
   security list-keychains -d user -s "$KC" /Library/Keychains/System.keychain
-  codesign --force --sign "$SIGN_ID" --timestamp=none "$APP" 2>/dev/null
+  # 有些 macOS 版本上 codesign 取私钥会弹「输入钥匙串密码」并一直等，这里最多等 12 秒
+  codesign --force --sign "$SIGN_ID" --timestamp=none "$APP" &
+  CS_PID=$!
+  WAITED=0
+  while kill -0 "$CS_PID" 2>/dev/null && [ "$WAITED" -lt 12 ]; do
+    sleep 1
+    WAITED=$((WAITED + 1))
+  done
+  if kill -0 "$CS_PID" 2>/dev/null; then
+    kill -9 "$CS_PID" 2>/dev/null || true
+    # shellcheck disable=SC2086
+    security list-keychains -d user -s $OLD_LIST /Library/Keychains/System.keychain
+    return 1
+  fi
+  wait "$CS_PID"
   RC=$?
   # shellcheck disable=SC2086
   security list-keychains -d user -s $OLD_LIST /Library/Keychains/System.keychain

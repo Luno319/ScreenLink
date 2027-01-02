@@ -1089,6 +1089,7 @@ final class MirrorController: NSObject, AVCaptureVideoDataOutputSampleBufferDele
     private let levelLabel = NSTextField(labelWithString: "— dB")
     private let rotateButton = NSButton(title: "旋转画面", target: nil, action: nil)
     private let libraryButton = NSButton(title: "录制列表", target: nil, action: nil)
+    private let cleanButton = NSButton(title: "输出纯净窗口", target: nil, action: nil)
     private let dirButton = NSButton(title: "录制目录…", target: nil, action: nil)
     private let pipCornerPopup = NSPopUpButton(frame: .zero, pullsDown: false)
     private let pipSizeSlider = NSSlider(value: 0.34, minValue: 0.20, maxValue: 0.50, target: nil, action: nil)
@@ -1328,6 +1329,11 @@ final class MirrorController: NSObject, AVCaptureVideoDataOutputSampleBufferDele
             previewView.rotates = true
         }
 
+        cleanButton.target = self
+        cleanButton.action = #selector(cleanWindowTapped(_:))
+        cleanButton.bezelStyle = .rounded
+        cleanButton.toolTip = "开一个只有设备画面、没有任何按钮和日志的窗口，给 OBS「窗口采集」或会议软件「共享窗口」抓画面"
+
         libraryButton.target = self
         libraryButton.action = #selector(libraryTapped(_:))
         libraryButton.bezelStyle = .rounded
@@ -1405,7 +1411,7 @@ final class MirrorController: NSObject, AVCaptureVideoDataOutputSampleBufferDele
         let volumeCard = makeCard("音量 · 电平", [volumeLabel, volumeSlider, levelBar, levelLabel])
 
         let pipCard = makeCard("画中画", [pipCornerPopup, pipPlaceButton, pipSizeSlider, pipSizeLabel])
-        let outputCard = makeCard("画面与输出", [rotateButton, libraryButton, dirButton, folderButton])
+        let outputCard = makeCard("画面与输出", [rotateButton, cleanButton, libraryButton, dirButton, folderButton])
 
         let row1 = makeRow([deviceCard, displayCard, wirelessCard, wholeScreenCard])
         let row2 = makeRow([recordCard, audioCard, volumeCard])
@@ -2482,6 +2488,22 @@ final class MirrorController: NSObject, AVCaptureVideoDataOutputSampleBufferDele
         log(on ? "画面已旋转 90°（下次启动会记住）。" : "画面已恢复原始方向。")
     }
 
+    @objc private func cleanWindowTapped(_ sender: Any?) {
+        CleanWindowOutput.shared.toggle()
+        syncCleanWindowUI()
+    }
+
+    func cleanWindowFromMenu() {
+        CleanWindowOutput.shared.toggle()
+        syncCleanWindowUI()
+    }
+
+    func syncCleanWindowUI() {
+        let on = CleanWindowOutput.shared.isOn
+        cleanButton.title = on ? "■ 收起纯净窗口" : "输出纯净窗口"
+        cleanButton.state = on ? .on : .off
+    }
+
     @objc private func libraryTapped(_ sender: Any?) {
         if libraryWindow == nil { libraryWindow = RecordingLibraryWindow() }
         libraryWindow?.show()
@@ -3045,6 +3067,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         // 纯净窗口输出：单独开一个只有画面、没有任何控件的窗口，供 OBS 窗口采集 / 会议软件抓画面
         CleanWindowOutput.shared.install()
         CleanWindowOutput.shared.onLog = { [weak self] s in self?.controller?.log(s) }
+        CleanWindowOutput.shared.onStateChange = { [weak self] _ in self?.controller?.syncCleanWindowUI() }
+        controller.syncCleanWindowUI()
 
         NSApp.activate(ignoringOtherApps: true)
 
@@ -3074,6 +3098,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         menu.addItem(withTitle: "开始 / 停止镜像　⌘⇧M", action: #selector(menuToggleMirror(_:)), keyEquivalent: "")
         menu.addItem(withTitle: "截图　⌘⇧S", action: #selector(menuSnapshot(_:)), keyEquivalent: "")
         menu.addItem(withTitle: "全屏画面 / 退出全屏　⌘⇧F", action: #selector(menuToggleFullscreen(_:)), keyEquivalent: "")
+        menu.addItem(withTitle: "输出纯净窗口（给 OBS 抓画面）　⌘⇧C", action: #selector(menuToggleCleanWindow(_:)), keyEquivalent: "")
         menu.addItem(.separator())
         menu.addItem(withTitle: "录制列表…", action: #selector(menuLibrary(_:)), keyEquivalent: "")
         menu.addItem(withTitle: "更改录制目录…", action: #selector(menuPickDirectory(_:)), keyEquivalent: "")
@@ -3096,6 +3121,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 item.title = paused ? "继续录制　⌘⇧P" : "暂停录制　⌘⇧P"
                 item.isEnabled = recording
             }
+            if item.action == #selector(menuToggleCleanWindow(_:)) {
+                item.title = CleanWindowOutput.shared.isOn
+                    ? "收起纯净窗口　⌘⇧C"
+                    : "输出纯净窗口（给 OBS 抓画面）　⌘⇧C"
+            }
         }
         statusItem?.button?.title = recording ? (paused ? "◉ PAUSE" : "◉ REC") : "◉"
     }
@@ -3117,6 +3147,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         HotKeyCenter.shared.register(keyCode: UInt32(kVK_ANSI_F), modifiers: UInt32(cmdKey | shiftKey)) { [weak self] in
             self?.controller?.toggleFullscreenFromMenu()
         }
+        HotKeyCenter.shared.register(keyCode: UInt32(kVK_ANSI_C), modifiers: UInt32(cmdKey | shiftKey)) { [weak self] in
+            self?.controller?.cleanWindowFromMenu()
+        }
     }
 
     @objc private func showWindow(_ sender: Any?) {
@@ -3128,6 +3161,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     @objc private func menuTogglePause(_ sender: Any?) { controller?.togglePauseFromMenu() }
     @objc private func menuToggleMirror(_ sender: Any?) { controller?.toggleMirrorFromMenu() }
     @objc private func menuSnapshot(_ sender: Any?) { controller?.snapshotFromMenu() }
+    @objc private func menuToggleCleanWindow(_ sender: Any?) {
+        controller?.cleanWindowFromMenu()
+    }
+
     @objc private func menuToggleFullscreen(_ sender: Any?) { controller?.toggleFullscreenFromMenu() }
     @objc private func menuLibrary(_ sender: Any?) { controller?.openLibraryFromMenu() }
     @objc private func menuPickDirectory(_ sender: Any?) { controller?.pickDirectoryFromMenu() }
