@@ -2397,9 +2397,10 @@ final class MirrorController: NSObject, AVCaptureVideoDataOutputSampleBufferDele
         if urls.count == 1 {
             alert.messageText = "要把「\(urls[0].lastPathComponent)」转成通用 mp4 吗？"
         } else {
-            alert.messageText = "要把这 \(urls.count) 段录屏转成通用 mp4 吗？"
+            alert.messageText = "要把这 \(urls.count) 段录屏合并成一条 mp4 吗？"
         }
-        alert.informativeText = "原始 .mov 会保留，另转一份 H.264 + AAC 的 mp4——发微信、进剪映、投稿都不会被挑编码。转码在后台跑，可以继续用别的功能。"
+        let mergeHint = urls.count > 1 ? "这 \(urls.count) 段会按顺序拼成一条完整视频，" : ""
+        alert.informativeText = "原始 .mov 会保留，另转一份 H.264 + AAC 的 mp4——发微信、进剪映、投稿都不会被挑编码。" + mergeHint + "转码在后台跑，可以继续用别的功能。"
         alert.addButton(withTitle: "转成 mp4")
         alert.addButton(withTitle: "这次不用")
         alert.addButton(withTitle: "以后都不问")
@@ -2414,8 +2415,25 @@ final class MirrorController: NSObject, AVCaptureVideoDataOutputSampleBufferDele
         }
     }
 
-    /// 转一份 H.264 MP4（HEVC .mov 发微信 / 投稿常被拒）
+    /// 转一份 H.264 MP4（HEVC .mov 发微信 / 投稿常被拒）。
+    /// 分段录制的话，顺便把同一次录制的所有段合并成一条，只出一个 mp4。
     private func autoConvert(_ urls: [URL]) {
+        guard !urls.isEmpty else { return }
+        if urls.count > 1, let group = Transcoder.mergeGroup(urls) {
+            let dst = group.files[0].deletingLastPathComponent()
+                .appendingPathComponent(group.baseName)
+                .appendingPathExtension("mp4")
+            log("正在后台合并 \(group.files.count) 段并转 H.264：\(dst.lastPathComponent)（原 .mov 全部保留）")
+            Transcoder.transcode(sources: group.files, destination: dst) { [weak self] out, err in
+                guard let self else { return }
+                if let out {
+                    self.log("合并完成：\(out.lastPathComponent) · \(group.files.count) 段合成一条 · \(humanBytes(fileSize(of: out)))")
+                } else {
+                    self.log("合并转码失败（原 .mov 仍在，可单独转）：\(err ?? "未知")")
+                }
+            }
+            return
+        }
         for src in urls {
             let dst = src.deletingPathExtension().appendingPathExtension("mp4")
             log("正在后台转 H.264：\(dst.lastPathComponent)（原文件保留，可以继续用）")
@@ -2426,6 +2444,30 @@ final class MirrorController: NSObject, AVCaptureVideoDataOutputSampleBufferDele
                 } else {
                     self.log("转码失败（原文件仍在）：\(err ?? "未知")")
                 }
+            }
+        }
+    }
+
+    /// 手动合并选中/已记录的多段（菜单与库面板共用）：只转码不删原文件
+    func mergeSegments(_ urls: [URL]) {
+        guard urls.count > 1 else {
+            log("至少要选 2 段才能合并。")
+            return
+        }
+        guard let group = Transcoder.mergeGroup(urls) else {
+            log("这些文件不是同一次录制的分段（基名 + -2 / -3 …），没有合并。")
+            return
+        }
+        let dst = group.files[0].deletingLastPathComponent()
+            .appendingPathComponent(group.baseName)
+            .appendingPathExtension("mp4")
+        log("开始合并 \(group.files.count) 段 → \(dst.lastPathComponent)（原 .mov 保留）")
+        Transcoder.transcode(sources: group.files, destination: dst) { [weak self] out, err in
+            guard let self else { return }
+            if let out {
+                self.log("合并完成：\(out.lastPathComponent) · \(group.files.count) 段 · \(humanBytes(fileSize(of: out)))")
+            } else {
+                self.log("合并失败：\(err ?? "未知")")
             }
         }
     }
@@ -3215,6 +3257,38 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 }
 
 // MARK: - 入口
+
+if CommandLine.arguments.contains("--mergetest") {
+    let args = Array(CommandLine.arguments.drop(while: { $0 != "--mergetest" }).dropFirst())
+    let urls = args.map { URL(fileURLWithPath: $0) }
+    guard urls.count > 1 else {
+        print("用法：--mergetest <a.mov> <b.mov> …（同一次录制的分段）")
+        exit(1)
+    }
+    guard let group = Transcoder.mergeGroup(urls) else {
+        print("不是同一组分段（基名 + -2 / -3 …），按规则拒绝合并")
+        exit(2)
+    }
+    let dst = group.files[0].deletingLastPathComponent()
+        .appendingPathComponent(group.baseName)
+        .appendingPathExtension("mp4")
+    print("合并 \(group.files.count) 段 → \(dst.lastPathComponent)")
+    for u in group.files {
+        let a = AVURLAsset(url: u)
+        print("  输入 \(u.lastPathComponent) · \(String(format: "%.2f", CMTimeGetSeconds(a.duration)))s · \(humanBytes(fileSize(of: u)))")
+    }
+    let t0 = Date()
+    let (out, err) = Transcoder.perform(sources: group.files, destination: dst)
+    if let out {
+        let a = AVURLAsset(url: out)
+        print("成功：\(out.lastPathComponent) · 时长 \(String(format: "%.2f", CMTimeGetSeconds(a.duration)))s · \(humanBytes(fileSize(of: out))) · 耗时 \(String(format: "%.1f", Date().timeIntervalSince(t0)))s")
+        print("视频轨 \(a.tracks(withMediaType: .video).count) · 音频轨 \(a.tracks(withMediaType: .audio).count)")
+        exit(0)
+    } else {
+        print("失败：\(err ?? "未知")")
+        exit(3)
+    }
+}
 
 if CommandLine.arguments.contains("--selftest") {
     enableIOSScreenCaptureDevices()

@@ -265,6 +265,26 @@ final class RecordingLibraryWindow: NSObject, NSTableViewDataSource, NSTableView
             NSSound.beep()
             return
         }
+        // 选中的是同一次录制的分段 → 合并成一条 mp4，而不是转出一堆碎文件
+        if targets.count > 1, let group = Transcoder.mergeGroup(targets.map { $0.url }) {
+            for item in targets { converting.insert(item.name) }
+            let dst = group.files[0].deletingLastPathComponent()
+                .appendingPathComponent(group.baseName)
+                .appendingPathExtension("mp4")
+            statusLabel.stringValue = "正在合并 \(group.files.count) 段并转码 \(dst.lastPathComponent) …（后台进行，可继续操作）"
+            Transcoder.transcode(sources: group.files, destination: dst) { [weak self] out, err in
+                guard let self else { return }
+                for item in targets { self.converting.remove(item.name) }
+                if let out {
+                    self.statusLabel.stringValue = "合并完成：\(out.lastPathComponent) · \(group.files.count) 段 · \(humanBytes(fileSize(of: out)))"
+                } else {
+                    self.statusLabel.stringValue = "合并转码失败：\(err ?? "未知原因")"
+                }
+                self.reload()
+            }
+            table.reloadData()
+            return
+        }
         for item in targets {
             converting.insert(item.name)
             let src = item.url

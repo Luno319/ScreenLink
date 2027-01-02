@@ -106,22 +106,37 @@ enum UpdateChecker {
 final class Transcoder {
     /// 离线转码：视频 H.264，音轨（1 或 2 条）转 AAC，输出 .mp4
     static func transcode(source: URL, destination: URL, completion: @escaping (URL?, String?) -> Void) {
+        transcode(sources: [source], destination: destination, completion: completion)
+    }
+
+    /// 多段录屏合并转码：按传入顺序拼成一条连续时间线，一次写出单个 mp4
+    static func transcode(sources: [URL], destination: URL, completion: @escaping (URL?, String?) -> Void) {
         DispatchQueue.global(qos: .utility).async {
-            let result = perform(source: source, destination: destination)
+            let result = perform(sources: sources, destination: destination)
             DispatchQueue.main.async { completion(result.0, result.1) }
         }
     }
 
     static func perform(source: URL, destination: URL) -> (URL?, String?) {
+        perform(sources: [source], destination: destination)
+    }
+
+    static func perform(sources: [URL], destination: URL) -> (URL?, String?) {
         do {
-                let asset = AVURLAsset(url: source)
+                guard !sources.isEmpty else { return (nil, "没有可转的文件") }
+                let assets = sources.map { AVURLAsset(url: $0) }
+                guard let firstVideo = assets[0].tracks(withMediaType: .video).first else {
+                    return (nil, "源文件里没有视频轨")
+                }
+                // 编码参数按第一段的真实参数定（合并后轨道的 naturalSize / 帧率取不准）
+                let size = firstVideo.naturalSize
+                let fps = max(24, firstVideo.nominalFrameRate)
+                let asset: AVAsset = assets.count == 1 ? assets[0] : try Transcoder.composition(assets: assets)
                 let vTrack = asset.tracks(withMediaType: .video).first
                 let aTracks = asset.tracks(withMediaType: .audio)
                 guard let vTrack else {
-                    return (nil, "源文件里没有视频轨")
+                    return (nil, "合并后没有视频轨")
                 }
-                let size = vTrack.naturalSize
-                let fps = max(24, vTrack.nominalFrameRate)
                 let reader = try AVAssetReader(asset: asset)
                 let vOut = AVAssetReaderTrackOutput(track: vTrack, outputSettings: [
                     kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA
@@ -277,6 +292,71 @@ final class Transcoder {
             try? FileManager.default.removeItem(at: destination)
             return (nil, error.localizedDescription)
         }
+    }
+
+    // MARK: 分段合并
+
+    /// 把同一次录制的多段 .mov 拼成一条时间线（同一次录制必然同分辨率、同编码）
+    private static func composition(assets: [AVAsset]) throws -> AVMutableComposition {
+        let comp = AVMutableComposition()
+        guard let vComp = comp.addMutableTrack(withMediaType: .video,
+                                               preferredTrackID: kCMPersistentTrackID_Invalid) else {
+            throw NSError(domain: "LunoScreenLink", code: -1,
+                          userInfo: [NSLocalizedDescriptionKey: "无法创建合并视频轨"])
+        }
+        let audioCount = assets.map { $0.tracks(withMediaType: .audio).count }.max() ?? 0
+        var aComps: [AVMutableCompositionTrack] = []
+        for _ in 0..<audioCount {
+            if let t = comp.addMutableTrack(withMediaType: .audio,
+                                            preferredTrackID: kCMPersistentTrackID_Invalid) {
+                aComps.append(t)
+            }
+        }
+        var cursor = CMTime.zero
+        for a in assets {
+            let span = a.duration
+            if let srcV = a.tracks(withMediaType: .video).first {
+                let dur = CMTimeMinimum(span, srcV.timeRange.duration)
+                if dur > .zero {
+                    try? vComp.insertTimeRange(CMTimeRange(start: .zero, duration: dur), of: srcV, at: cursor)
+                }
+            }
+            for (i, srcA) in a.tracks(withMediaType: .audio).enumerated() where i < aComps.count {
+                let dur = CMTimeMinimum(span, srcA.timeRange.duration)
+                if dur > .zero {
+                    try? aComps[i].insertTimeRange(CMTimeRange(start: .zero, duration: dur), of: srcA, at: cursor)
+                }
+            }
+            cursor = CMTimeAdd(cursor, span)
+        }
+        return comp
+    }
+
+    /// 判断这堆文件是不是同一次录制的分段（base.mov、base-2.mov、base-3.mov…）。
+    /// 认定规则：其中名字最短的那个当基名，其余每个都必须是「基名-数字」。
+    /// 返回基名和按段号排好的文件列表；不是同一组就返回 nil（逐条转，别乱合）。
+    static func mergeGroup(_ urls: [URL]) -> (baseName: String, files: [URL])? {
+        guard urls.count > 1 else { return nil }
+        let named = urls.map { (name: $0.deletingPathExtension().lastPathComponent, url: $0) }
+        guard let shortest = named.min(by: { $0.name.count < $1.name.count }) else { return nil }
+        let base = shortest.name
+        for item in named where item.name != base {
+            guard item.name.hasPrefix(base) else { return nil }
+            let suffix = item.name.dropFirst(base.count)
+            guard suffix.hasPrefix("-") else { return nil }
+            let digits = suffix.dropFirst()
+            guard !digits.isEmpty, digits.count <= 3, digits.allSatisfy({ $0.isNumber }) else { return nil }
+        }
+        // 按段号排序：没有后缀的原始段排第一
+        let ordered = named.sorted { a, b in
+            func idx(_ n: String) -> Int {
+                guard n != base, n.hasPrefix(base + "-"),
+                      let v = Int(n.dropFirst(base.count + 1)) else { return 1 }
+                return v
+            }
+            return idx(a.name) < idx(b.name)
+        }.map { $0.url }
+        return (base, ordered)
     }
 }
 

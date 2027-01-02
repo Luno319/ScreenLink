@@ -3,8 +3,9 @@
 #
 # 签名说明：
 #   默认自签名（codesign -s -），零依赖。
-#   想避免「每次重编都要重新授权录屏」，可先造一个固定证书，再用环境变量指定：
+#   想用固定证书（同一签名身份重编不会重置录屏 / 摄像头授权）时，显式指定：
 #       SIGN_ID="ScreenLink Local Signing" ./build.sh
+#   注意：本机取该私钥每次都要求输钥匙串密码，脚本最多等 12 秒就退回自签名。
 #   用固定证书时钥匙串可能弹一次密码（点「始终允许」）；本脚本最多等 45 秒，
 #   等不到就自动退回自签名，不会把编译卡死。
 set -euo pipefail
@@ -38,7 +39,7 @@ pack
 # 证书放在专用钥匙串 LunoSigning.keychain-db 里（密码 slsign），
 # 签名期间临时把该钥匙串排到搜索列表首位，避免 codesign 去 login 钥匙串取私钥而弹密码框。
 KC="$HOME/Library/Keychains/LunoSigning.keychain-db"
-SIGN_ID="${SIGN_ID:-ScreenLink Local Signing}"
+SIGN_ID="${SIGN_ID:-}"    # 默认空 → 直接自签名，不碰钥匙串
 
 sign_with_identity() {
   security unlock-keychain -p slsign "$KC" >/dev/null 2>&1 || true
@@ -65,15 +66,18 @@ sign_with_identity() {
   return $RC
 }
 
-if [ -f "$KC" ] && security find-identity -v -p codesigning "$KC" 2>/dev/null | grep -q "$SIGN_ID"; then
-  echo "==> 签名（$SIGN_ID · 固定证书）"
+# 默认自签名：这台机器上取固定证书的私钥会稳定弹出「输入 LunoSigning 钥匙串密码」，
+# 拒绝了就会卡 12 秒再退回自签名，纯属添麻烦。要用固定身份签名时显式传：
+#     SIGN_ID="ScreenLink Local Signing" ./build.sh
+if [ -n "${SIGN_ID:-}" ] && [ -f "$KC" ] && security find-identity -v -p codesigning "$KC" 2>/dev/null | grep -q "$SIGN_ID"; then
+  echo "==> 签名（$SIGN_ID · 固定证书，可能会弹钥匙串密码）"
   if ! sign_with_identity; then
-    echo "==> 固定身份签名失败，改用自签名"
+    echo "==> 固定身份签名失败（多半是拒绝了钥匙串密码），改用自签名"
     pack
     codesign --force --sign - --timestamp=none "$APP"
   fi
 else
-  echo "==> 签名（自签名）"
+  echo "==> 签名（自签名，不碰钥匙串，不会弹窗）"
   codesign --force --sign - --timestamp=none "$APP"
 fi
 
