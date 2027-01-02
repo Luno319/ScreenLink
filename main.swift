@@ -2456,6 +2456,12 @@ final class MirrorController: NSObject, AVCaptureVideoDataOutputSampleBufferDele
     }
 
     var isRecordingActive: Bool { recorder != nil }
+
+    /// 除了录制之外还有没有别的任务在跑（无线接收 / 投屏 / 第二台设备 / 画中画 / 整屏录制 / AirPlay 抓窗口）
+    var hasActiveTasks: Bool {
+        receiver != nil || pipRecorder != nil || screenRecorder != nil
+            || secondWindow != nil || castWindow != nil || airPlayCapture != nil
+    }
     var isRecordingPaused: Bool { recorder?.isPaused == true }
 
     func stopRecording(completion: (() -> Void)? = nil) {
@@ -3313,8 +3319,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     @objc private func menuPickDirectory(_ sender: Any?) { controller?.pickDirectoryFromMenu() }
     @objc private func menuOpenFolder(_ sender: Any?) { NSWorkspace.shared.open(recordingsDirectory()) }
 
-    /// 关窗口不退出，程序留在菜单栏（点 ◉ 还能继续录）
-    func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
+    /// 关窗口就是关 App：没在跑任务时直接退出。
+    /// 只有录制 / 接收 / 投屏还在跑的时候才留在菜单栏继续，并在日志里说清怎么彻底退。
+    func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
+        guard let controller else { return true }
+        if controller.isRecordingActive || controller.hasActiveTasks {
+            controller.log("窗口已关，但录制 / 接收还没停：任务继续跑。彻底退出请按 ⌘Q，或点菜单栏 ◉ → 退出 LunoScreenLink。")
+            return false
+        }
+        return true
+    }
 
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
         if !flag { window?.makeKeyAndOrderFront(nil) }
@@ -3327,9 +3341,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
         guard let controller, controller.isRecordingActive else { return .terminateNow }
-        controller.stopRecording {
-            sender.reply(toApplicationShouldTerminate: true)
+        // 录制先在后台收尾文件，收完再退
+        var replied = false
+        let finishOnce = {
+            if !replied {
+                replied = true
+                sender.reply(toApplicationShouldTerminate: true)
+            }
         }
+        controller.stopRecording { finishOnce() }
+        // 兜底：写入器卡住时最多等 8 秒，别让 App 永远退不掉（文件已写出的部分不会丢）
+        DispatchQueue.main.asyncAfter(deadline: .now() + 8) { finishOnce() }
         return .terminateLater
     }
 
